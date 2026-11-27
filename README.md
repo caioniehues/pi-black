@@ -55,7 +55,7 @@ For Anthropic OAuth requests, Pi Black reproduces the version-specific SDK-CLI r
 - exact billing and Agent SDK system-block ordering;
 - full requests without Pi's message threads, so every request keeps the billing block;
 - the prompt-dependent `cc_version` suffix;
-- structure-aware `cch` calculation using seeded XXH64;
+- byte-level `cch` calculation using seeded XXH64 matching the Claude Code native engine (emptying string `model` values at any depth, excluding `max_tokens`/`fallbacks`/`fallback_credit_token` with native comma rules, and patching `system[0].text` in place);
 - per-request `x-client-request-id` values;
 - Claude Code session headers;
 - automatically discovered identity metadata when available.

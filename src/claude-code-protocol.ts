@@ -247,6 +247,189 @@ export async function transformClaudeCodePayload(
 	return transformed;
 }
 
+const CCH_EXCLUDED_KEYS = new Set([
+	'"max_tokens"',
+	'"fallbacks"',
+	'"fallback_credit_token"',
+]);
+
+interface CchScanResult {
+	hashInput: string;
+	billingTextSpan: [number, number] | undefined;
+}
+
+// Byte-level hash view matching the claude-code native engine (validated against
+// claude-code 2.1.220-2.1.295 wire samples): every "model" key whose value is a
+// string is emptied at any depth; max_tokens/fallbacks/fallback_credit_token
+// members are dropped from the view with the native comma rules (a trailing run
+// of two or more excluded members keeps the preceding comma). Everything else
+// stays byte-identical, so unusual escapes or number spellings never change the
+// hash. Also locates the raw string span of root `system[0].text` so patching
+// can replace the placeholder in-place without re-serializing the body.
+function scanCchBody(body: string): CchScanResult {
+	const edits: Array<{ start: number; end: number }> = [];
+	let billingTextSpan: [number, number] | undefined;
+	let pos = 0;
+
+	const skipWhitespace = () => {
+		while (pos < body.length && " \t\r\n".includes(body[pos])) pos++;
+	};
+	const consume = (character: string) => {
+		if (body[pos] === character) {
+			pos++;
+			return true;
+		}
+		return false;
+	};
+	const parseString = (): [number, number] => {
+		const start = pos;
+		if (body[pos] !== '"')
+			throw new Error("Pi Black cch input expected a JSON string");
+		pos++;
+		while (pos < body.length) {
+			if (body[pos] === "\\") pos += 2;
+			else if (body[pos] === '"') {
+				pos++;
+				return [start, pos];
+			} else pos++;
+		}
+		throw new Error("Pi Black cch input has an unterminated JSON string");
+	};
+	const parseValue = (
+		collect: boolean,
+		trackBillingSystemArray = false,
+	): void => {
+		skipWhitespace();
+		if (body[pos] === "{") return parseObject(collect, false, false);
+		if (body[pos] === "[") {
+			pos++;
+			skipWhitespace();
+			if (consume("]")) return;
+			let elementIndex = 0;
+			for (;;) {
+				skipWhitespace();
+				if (trackBillingSystemArray && elementIndex === 0 && body[pos] === "{")
+					parseObject(collect, false, true);
+				else parseValue(collect, false);
+				elementIndex++;
+				skipWhitespace();
+				if (consume(",")) continue;
+				if (consume("]")) return;
+				throw new Error("Pi Black cch input has invalid array syntax");
+			}
+		}
+		if (body[pos] === '"') {
+			parseString();
+			return;
+		}
+		const start = pos;
+		while (pos < body.length && !",}] \t\r\n".includes(body[pos])) pos++;
+		if (pos === start)
+			throw new Error("Pi Black cch input has an invalid JSON value");
+	};
+	function parseObject(
+		collect: boolean,
+		isRoot: boolean,
+		isBillingBlock: boolean,
+	): void {
+		pos++;
+		skipWhitespace();
+		if (consume("}")) return;
+		const members: Array<{
+			start: number;
+			end: number;
+			commaBefore: number;
+			commaAfter: number;
+			excluded: boolean;
+		}> = [];
+		let commaBefore = -1;
+		for (;;) {
+			skipWhitespace();
+			const memberStart = pos;
+			const [keyStart, keyEnd] = parseString();
+			skipWhitespace();
+			if (!consume(":"))
+				throw new Error("Pi Black cch input is missing an object colon");
+			skipWhitespace();
+			const key = body.slice(keyStart, keyEnd);
+			const excluded = collect && CCH_EXCLUDED_KEYS.has(key);
+			if (collect && key === '"model"' && body[pos] === '"') {
+				const [valueStart, valueEnd] = parseString();
+				edits.push({ start: valueStart + 1, end: valueEnd - 1 });
+			} else if (isBillingBlock && key === '"text"' && body[pos] === '"') {
+				const [valueStart, valueEnd] = parseString();
+				billingTextSpan = [valueStart, valueEnd];
+			} else {
+				const isRootSystem = isRoot && key === '"system"';
+				if (isRootSystem) billingTextSpan = undefined;
+				parseValue(collect && !excluded, isRootSystem);
+			}
+			const memberEnd = pos;
+			skipWhitespace();
+			let commaAfter = -1;
+			if (consume(",")) commaAfter = pos - 1;
+			members.push({
+				start: memberStart,
+				end: memberEnd,
+				commaBefore,
+				commaAfter,
+				excluded,
+			});
+			if (commaAfter >= 0) {
+				commaBefore = commaAfter;
+				continue;
+			}
+			if (!consume("}"))
+				throw new Error("Pi Black cch input is missing an object end");
+			break;
+		}
+		if (collect) {
+			let index = 0;
+			while (index < members.length) {
+				if (!members[index].excluded) {
+					index++;
+					continue;
+				}
+				let last = index;
+				while (last + 1 < members.length && members[last + 1].excluded) last++;
+				if (last + 1 < members.length)
+					edits.push({
+						start: members[index].start,
+						end: members[last].commaAfter + 1,
+					});
+				else if (index > 0 && last > index)
+					edits.push({ start: members[index].start, end: members[last].end });
+				else if (index > 0)
+					edits.push({
+						start: members[index].commaBefore,
+						end: members[last].end,
+					});
+				else edits.push({ start: members[index].start, end: members[last].end });
+				index = last + 1;
+			}
+		}
+	}
+
+	skipWhitespace();
+	if (body[pos] === "{") parseObject(true, true, false);
+	else parseValue(true, false);
+	skipWhitespace();
+	if (pos !== body.length)
+		throw new Error("Pi Black cch input has trailing JSON data");
+	edits.sort((a, b) => a.start - b.start);
+	let normalized = "";
+	let cursor = 0;
+	for (const edit of edits) {
+		normalized += body.slice(cursor, edit.start);
+		cursor = edit.end;
+	}
+	return { hashInput: normalized + body.slice(cursor), billingTextSpan };
+}
+
+export function cchHashInput(body: string): string {
+	return scanCchBody(body).hashInput;
+}
+
 export function patchClaudeCodeCch(serializedBody: string): string {
 	let body: JsonObject;
 	try {
@@ -275,15 +458,22 @@ export function patchClaudeCodeCch(serializedBody: string): string {
 		if (/; cch=[0-9a-f]{5};$/u.test(billingText)) return serializedBody;
 		throw new Error("Pi Black OAuth request has an invalid cch billing value");
 	}
-	if (typeof body.model !== "string" || !("max_tokens" in body)) {
-		throw new Error("Pi Black OAuth request is missing model or max_tokens");
+
+	const { hashInput, billingTextSpan } = scanCchBody(serializedBody);
+	const rawBilling = billingTextSpan
+		? serializedBody.slice(billingTextSpan[0], billingTextSpan[1])
+		: undefined;
+	const placeholderOffset = rawBilling?.indexOf(CCH_PLACEHOLDER) ?? -1;
+	if (billingTextSpan && placeholderOffset >= 0) {
+		const hash = xxHash64(new TextEncoder().encode(hashInput), CCH_SEED);
+		const cch = (hash & 0xfffffn).toString(16).padStart(5, "0");
+		const start = billingTextSpan[0] + placeholderOffset;
+		return `${serializedBody.slice(0, start)}cch=${cch}${serializedBody.slice(start + CCH_PLACEHOLDER.length)}`;
 	}
 
-	const normalized = structuredClone(body);
-	normalized.model = "";
-	delete normalized.max_tokens;
-	const hashInput = JSON.stringify(normalized);
-	const hash = xxHash64(new TextEncoder().encode(hashInput), CCH_SEED);
+	const canonical = JSON.stringify(body);
+	const { hashInput: canonicalHashInput } = scanCchBody(canonical);
+	const hash = xxHash64(new TextEncoder().encode(canonicalHashInput), CCH_SEED);
 	const cch = (hash & 0xfffffn).toString(16).padStart(5, "0");
 	body.system[0].text = billingText.replace(CCH_PLACEHOLDER, `cch=${cch}`);
 	return JSON.stringify(body);
