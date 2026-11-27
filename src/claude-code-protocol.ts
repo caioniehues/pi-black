@@ -262,29 +262,6 @@ export function parseClaudeCodeIdentity(
 	return { deviceId: value.userID, accountUuid };
 }
 
-export async function discoverClaudeCodeIdentity(
-	env: NodeJS.ProcessEnv = process.env,
-	configPath?: string,
-): Promise<ClaudeCodeIdentity | undefined> {
-	const deviceId = env.CLAUDE_CODE_DEVICE_ID;
-	const accountUuid = env.CLAUDE_CODE_ACCOUNT_UUID;
-	if (deviceId && accountUuid) {
-		const fromEnvironment = parseClaudeCodeIdentity({
-			userID: deviceId,
-			oauthAccount: { accountUuid },
-		});
-		if (fromEnvironment) return fromEnvironment;
-	}
-
-	const path =
-		configPath ?? join(env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
-	try {
-		return parseClaudeCodeIdentity(JSON.parse(await readFile(path, "utf8")));
-	} catch {
-		return undefined;
-	}
-}
-
 export function createIdentityResolver(
 	env: NodeJS.ProcessEnv = process.env,
 	configPath?: string,
@@ -401,7 +378,9 @@ interface CchScanResult {
 }
 
 // Byte-level hash view matching the claude-code native engine (validated against
-// claude-code 2.1.220-2.1.295 wire samples): every "model" key whose value is a
+// claude-code 2.1.220-2.1.295 wire samples; the oracle tests use 2.1.295 values and
+// have not been re-captured for 2.1.332, the version advertised by
+// CLAUDE_CODE_VERSION): every "model" key whose value is a
 // string is emptied at any depth; max_tokens/fallbacks/fallback_credit_token
 // members are dropped from the view with the native comma rules (a trailing run
 // of two or more excluded members keeps the preceding comma). Everything else

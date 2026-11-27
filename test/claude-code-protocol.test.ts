@@ -11,7 +11,6 @@ import {
 	claudeCodeVersionFingerprint,
 	createClaudeCodeFetch,
 	createIdentityResolver,
-	discoverClaudeCodeIdentity,
 	parseClaudeCodeIdentity,
 	patchClaudeCodeCch,
 	resolveClaudeCodeEntrypoint,
@@ -71,7 +70,7 @@ describe("Claude Code protocol", () => {
 			JSON.stringify({ userID: deviceId, oauthAccount: { accountUuid } }),
 		);
 
-		expect(await discoverClaudeCodeIdentity({}, path)).toEqual({
+		expect(await createIdentityResolver({}, path)()).toEqual({
 			deviceId,
 			accountUuid,
 		});
