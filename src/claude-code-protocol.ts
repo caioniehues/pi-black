@@ -442,7 +442,10 @@ function scanCchBody(body: string, requireRootObject = false): CchScanResult {
 		trackBillingSystemArray = false,
 	): void => {
 		skipWhitespace();
-		if (body[pos] === "{") return parseObject(collect, false, false);
+		if (body[pos] === "{") {
+			parseObject(collect, false, false);
+			return;
+		}
 		if (body[pos] === "[") {
 			pos++;
 			skipWhitespace();

@@ -1,4 +1,4 @@
-From e90404ac5d0afec5976c1f6793033da905ceaf51 Mon Sep 17 00:00:00 2001
+From 9231d3f322945c5661f5cb936a9f73f1423625b4 Mon Sep 17 00:00:00 2001
 From: Pi OAuth Compatibility Maintainers <noreply@example.invalid>
 Date: Fri, 27 Nov 2026 14:00:08 -0300
 Subject: [PATCH] fix(ai): match native cch hash view and use cli entrypoint
@@ -9,14 +9,14 @@ comma rules, in-place billing block patching) and switch default entrypoint
 from sdk-cli to cli to avoid the ~1.8x-2.9x 5-hour window multiplier on
 sdk-* entrypoints (anthropics/claude-code#97074).
 ---
- packages/ai/src/api/anthropic-claude-code.ts  | 172 +++++++++++++++++-
+ packages/ai/src/api/anthropic-claude-code.ts  | 175 +++++++++++++++++-
  packages/ai/src/api/anthropic-messages.ts     |   9 +-
  packages/ai/test/anthropic-auth-token.test.ts |   4 +-
  .../ai/test/anthropic-claude-code.test.ts     |  40 +++-
- 4 files changed, 213 insertions(+), 12 deletions(-)
+ 4 files changed, 216 insertions(+), 12 deletions(-)
 
 diff --git a/packages/ai/src/api/anthropic-claude-code.ts b/packages/ai/src/api/anthropic-claude-code.ts
-index 5ea6013b7..31d5166e8 100644
+index 5ea6013b7..8f2e8363e 100644
 --- a/packages/ai/src/api/anthropic-claude-code.ts
 +++ b/packages/ai/src/api/anthropic-claude-code.ts
 @@ -1,7 +1,9 @@
@@ -30,7 +30,7 @@ index 5ea6013b7..31d5166e8 100644
  
  const CCH_PLACEHOLDER = "cch=00000";
  const CCH_SEED = 0x4d659218e32a3268n;
-@@ -116,6 +118,156 @@ export async function buildClaudeCodeBillingHeader(messages: Message[]): Promise
+@@ -116,6 +118,159 @@ export async function buildClaudeCodeBillingHeader(messages: Message[]): Promise
  	return `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.${fingerprint}; cc_entrypoint=${CLAUDE_CODE_ENTRYPOINT}; ${CCH_PLACEHOLDER};`;
  }
  
@@ -71,7 +71,10 @@ index 5ea6013b7..31d5166e8 100644
 +	};
 +	const parseValue = (collect: boolean, trackBillingSystemArray = false): void => {
 +		skipWhitespace();
-+		if (body[pos] === "{") return parseObject(collect, false, false);
++		if (body[pos] === "{") {
++			parseObject(collect, false, false);
++			return;
++		}
 +		if (body[pos] === "[") {
 +			pos++;
 +			skipWhitespace();
@@ -187,7 +190,7 @@ index 5ea6013b7..31d5166e8 100644
  export function patchClaudeCodeCch(serializedBody: string): string {
  	let body: Record<string, unknown>;
  	try {
-@@ -137,14 +289,20 @@ export function patchClaudeCodeCch(serializedBody: string): string {
+@@ -137,14 +292,20 @@ export function patchClaudeCodeCch(serializedBody: string): string {
  		if (/; cch=[0-9a-f]{5};$/u.test(billingBlock.text)) return serializedBody;
  		throw new Error("Claude Code OAuth request has an invalid cch billing value");
  	}
