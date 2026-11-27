@@ -10,7 +10,10 @@ import type {
 } from "@earendil-works/pi-ai";
 
 export const CLAUDE_CODE_VERSION = "2.1.332";
-export const CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
+// Use the interactive "cli" entrypoint rather than "sdk-cli": headless sdk-*
+// entrypoints incur a ~1.8x-2.9x 5-hour subscription window multiplier
+// (anthropics/claude-code#97074).
+export const CLAUDE_CODE_ENTRYPOINT = "cli";
 
 const CCH_PLACEHOLDER = "cch=00000";
 const CCH_SEED = 0x4d659218e32a3268n;

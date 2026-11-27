@@ -50,7 +50,7 @@ Current subscription routing also works when that optional metadata is unavailab
 
 ## What it changes
 
-For Anthropic OAuth requests, Pi Black reproduces the version-specific SDK-CLI request shape:
+For Anthropic OAuth requests, Pi Black reproduces the version-specific interactive CLI request shape:
 
 - exact billing and Agent SDK system-block ordering;
 - full requests without Pi's message threads, so every request keeps the billing block;

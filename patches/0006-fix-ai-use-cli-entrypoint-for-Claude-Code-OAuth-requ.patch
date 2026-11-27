@@ -1,0 +1,90 @@
+From ca7eb878c11947233dc0181ec416de3ca449a672 Mon Sep 17 00:00:00 2001
+From: Pi OAuth Compatibility Maintainers <noreply@example.invalid>
+Date: Fri, 27 Nov 2026 14:23:21 -0300
+Subject: [PATCH] fix(ai): use cli entrypoint for Claude Code OAuth requests
+
+Switch CLAUDE_CODE_ENTRYPOINT from sdk-cli to cli to avoid the ~1.8x-2.9x
+5-hour subscription window multiplier on headless sdk-* entrypoints
+(anthropics/claude-code#97074).
+---
+ packages/ai/src/api/anthropic-claude-code.ts   | 4 +++-
+ packages/ai/src/api/anthropic-messages.ts      | 9 +++++++--
+ packages/ai/test/anthropic-auth-token.test.ts  | 4 ++--
+ packages/ai/test/anthropic-claude-code.test.ts | 2 +-
+ 4 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/packages/ai/src/api/anthropic-claude-code.ts b/packages/ai/src/api/anthropic-claude-code.ts
+index 5ea6013b7..a6cb08ba6 100644
+--- a/packages/ai/src/api/anthropic-claude-code.ts
++++ b/packages/ai/src/api/anthropic-claude-code.ts
+@@ -1,7 +1,9 @@
+ import type { FetchFunction, Message } from "../types.ts";
+ 
+ export const CLAUDE_CODE_VERSION = "2.1.332";
+-export const CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
++// Use interactive "cli" entrypoint rather than "sdk-cli" to avoid the ~1.8x-2.9x
++// 5-hour subscription window multiplier on sdk-* entrypoints (anthropics/claude-code#97074).
++export const CLAUDE_CODE_ENTRYPOINT = "cli";
+ 
+ const CCH_PLACEHOLDER = "cch=00000";
+ const CCH_SEED = 0x4d659218e32a3268n;
+diff --git a/packages/ai/src/api/anthropic-messages.ts b/packages/ai/src/api/anthropic-messages.ts
+index 7ff29eb32..3daae85dc 100644
+--- a/packages/ai/src/api/anthropic-messages.ts
++++ b/packages/ai/src/api/anthropic-messages.ts
+@@ -60,7 +60,12 @@ import {
+ 	type TranscriptContext,
+ } from "../utils/transcript.ts";
+ 
+-import { buildClaudeCodeBillingHeader, CLAUDE_CODE_VERSION, createClaudeCodeFetch } from "./anthropic-claude-code.ts";
++import {
++	buildClaudeCodeBillingHeader,
++	CLAUDE_CODE_ENTRYPOINT,
++	CLAUDE_CODE_VERSION,
++	createClaudeCodeFetch,
++} from "./anthropic-claude-code.ts";
+ import {
+ 	getJsonSchemaToolParameters,
+ 	prefersJsonSchemaStrictSampling,
+@@ -1301,7 +1306,7 @@ function createClient(
+ 				{
+ 					accept: "application/json",
+ 					"anthropic-dangerous-direct-browser-access": "true",
+-					"user-agent": `claude-cli/${CLAUDE_CODE_VERSION} (external, sdk-cli)`,
++					"user-agent": `claude-cli/${CLAUDE_CODE_VERSION} (external, ${CLAUDE_CODE_ENTRYPOINT})`,
+ 					"x-app": "cli",
+ 					...(sessionId ? { "x-claude-code-session-id": sessionId } : {}),
+ 				},
+diff --git a/packages/ai/test/anthropic-auth-token.test.ts b/packages/ai/test/anthropic-auth-token.test.ts
+index 91959489f..e69066541 100644
+--- a/packages/ai/test/anthropic-auth-token.test.ts
++++ b/packages/ai/test/anthropic-auth-token.test.ts
+@@ -179,10 +179,10 @@ describe("Anthropic auth token env", () => {
+ 		expect(mockState.constructorOpts?.authToken).toBe("sk-ant-oat-test");
+ 		expect(mockState.createParams?.betas).toContain("oauth-2025-04-20");
+ 		const headers = mockState.constructorOpts?.defaultHeaders as Record<string, string>;
+-		expect(headers["user-agent"]).toBe("claude-cli/2.1.332 (external, sdk-cli)");
++		expect(headers["user-agent"]).toBe("claude-cli/2.1.332 (external, cli)");
+ 		const system = mockState.createParams?.system as Array<{ text: string; cache_control?: unknown }>;
+ 		expect(system[0].text).toMatch(
+-			/^x-anthropic-billing-header: cc_version=2\.1\.332\.[0-9a-f]{3}; cc_entrypoint=sdk-cli; cch=00000;$/,
++			/^x-anthropic-billing-header: cc_version=2\.1\.332\.[0-9a-f]{3}; cc_entrypoint=cli; cch=00000;$/,
+ 		);
+ 		expect(system[0].cache_control).toBeUndefined();
+ 		expect(system[1]).toEqual({
+diff --git a/packages/ai/test/anthropic-claude-code.test.ts b/packages/ai/test/anthropic-claude-code.test.ts
+index 4da2126f8..fb5b22c70 100644
+--- a/packages/ai/test/anthropic-claude-code.test.ts
++++ b/packages/ai/test/anthropic-claude-code.test.ts
+@@ -20,7 +20,7 @@ describe("Claude Code Anthropic request compatibility", () => {
+ 	it("reproduces the recovered cc_version prompt fingerprint", async () => {
+ 		expect(await claudeCodeVersionFingerprint(promptMessages("Reply with exactly: PROBE_OK"))).toBe("bc5");
+ 		expect(await buildClaudeCodeBillingHeader(promptMessages("Reply with exactly: PROBE_OK"))).toBe(
+-			"x-anthropic-billing-header: cc_version=2.1.332.bc5; cc_entrypoint=sdk-cli; cch=00000;",
++			"x-anthropic-billing-header: cc_version=2.1.332.bc5; cc_entrypoint=cli; cch=00000;",
+ 		);
+ 	});
+ 
+-- 
+2.56.1
+

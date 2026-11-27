@@ -135,7 +135,7 @@ describe("Anthropic provider wrapper", () => {
 			"You are a Claude agent, built on Anthropic's Claude Agent SDK.",
 		);
 		expect(options?.headers).toMatchObject({
-			"user-agent": `claude-cli/${CLAUDE_CODE_VERSION} (external, sdk-cli)`,
+			"user-agent": `claude-cli/${CLAUDE_CODE_VERSION} (external, cli)`,
 			"x-app": "cli",
 			"x-claude-code-session-id": "11111111-2222-4333-8444-555555555555",
 		});
