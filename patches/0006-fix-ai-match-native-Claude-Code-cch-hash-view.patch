@@ -1,0 +1,256 @@
+From ca3de60d7061ae1a1316442dc001f9f6c6e6a86e Mon Sep 17 00:00:00 2001
+From: Pi OAuth Compatibility Maintainers <noreply@example.invalid>
+Date: Fri, 27 Nov 2026 14:26:35 -0300
+Subject: [PATCH] fix(ai): match native Claude Code cch hash view
+
+Use a byte-level JSON scanner to match the Claude Code native engine cch
+hash view (deep string model emptying, max_tokens/fallbacks/fallback_credit_token
+exclusion with native comma rules, and in-place system[0].text patching).
+---
+ packages/ai/src/api/anthropic-claude-code.ts  | 171 +++++++++++++++++-
+ .../ai/test/anthropic-claude-code.test.ts     |  38 ++++
+ 2 files changed, 203 insertions(+), 6 deletions(-)
+
+diff --git a/packages/ai/src/api/anthropic-claude-code.ts b/packages/ai/src/api/anthropic-claude-code.ts
+index 5ea6013b7..b900719b8 100644
+--- a/packages/ai/src/api/anthropic-claude-code.ts
++++ b/packages/ai/src/api/anthropic-claude-code.ts
+@@ -116,6 +116,159 @@ export async function buildClaudeCodeBillingHeader(messages: Message[]): Promise
+ 	return `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.${fingerprint}; cc_entrypoint=${CLAUDE_CODE_ENTRYPOINT}; ${CCH_PLACEHOLDER};`;
+ }
+ 
++const CCH_EXCLUDED_KEYS = new Set(['"max_tokens"', '"fallbacks"', '"fallback_credit_token"']);
++
++interface CchScanResult {
++	hashInput: string;
++	billingTextSpan: [number, number] | undefined;
++}
++
++function scanCchBody(body: string): CchScanResult {
++	const edits: Array<{ start: number; end: number }> = [];
++	let billingTextSpan: [number, number] | undefined;
++	let pos = 0;
++
++	const skipWhitespace = () => {
++		while (pos < body.length && " \t\r\n".includes(body[pos])) pos++;
++	};
++	const consume = (character: string) => {
++		if (body[pos] === character) {
++			pos++;
++			return true;
++		}
++		return false;
++	};
++	const parseString = (): [number, number] => {
++		const start = pos;
++		if (body[pos] !== '"') throw new Error("Claude Code cch input expected a JSON string");
++		pos++;
++		while (pos < body.length) {
++			if (body[pos] === "\\") pos += 2;
++			else if (body[pos] === '"') {
++				pos++;
++				return [start, pos];
++			} else pos++;
++		}
++		throw new Error("Claude Code cch input has an unterminated JSON string");
++	};
++	const parseValue = (collect: boolean, trackBillingSystemArray = false): void => {
++		skipWhitespace();
++		if (body[pos] === "{") {
++			parseObject(collect, false, false);
++			return;
++		}
++		if (body[pos] === "[") {
++			pos++;
++			skipWhitespace();
++			if (consume("]")) return;
++			let elementIndex = 0;
++			for (;;) {
++				skipWhitespace();
++				if (trackBillingSystemArray && elementIndex === 0 && body[pos] === "{") parseObject(collect, false, true);
++				else parseValue(collect, false);
++				elementIndex++;
++				skipWhitespace();
++				if (consume(",")) continue;
++				if (consume("]")) return;
++				throw new Error("Claude Code cch input has invalid array syntax");
++			}
++		}
++		if (body[pos] === '"') {
++			parseString();
++			return;
++		}
++		const start = pos;
++		while (pos < body.length && !",}] \t\r\n".includes(body[pos])) pos++;
++		if (pos === start) throw new Error("Claude Code cch input has an invalid JSON value");
++	};
++	function parseObject(collect: boolean, isRoot: boolean, isBillingBlock: boolean): void {
++		pos++;
++		skipWhitespace();
++		if (consume("}")) return;
++		const members: Array<{
++			start: number;
++			end: number;
++			commaBefore: number;
++			commaAfter: number;
++			excluded: boolean;
++		}> = [];
++		let commaBefore = -1;
++		for (;;) {
++			skipWhitespace();
++			const memberStart = pos;
++			const [keyStart, keyEnd] = parseString();
++			skipWhitespace();
++			if (!consume(":")) throw new Error("Claude Code cch input is missing an object colon");
++			skipWhitespace();
++			const key = body.slice(keyStart, keyEnd);
++			const excluded = collect && CCH_EXCLUDED_KEYS.has(key);
++			if (collect && key === '"model"' && body[pos] === '"') {
++				const [valueStart, valueEnd] = parseString();
++				edits.push({ start: valueStart + 1, end: valueEnd - 1 });
++			} else if (isBillingBlock && key === '"text"' && body[pos] === '"') {
++				const [valueStart, valueEnd] = parseString();
++				billingTextSpan = [valueStart, valueEnd];
++			} else {
++				const isRootSystem = isRoot && key === '"system"';
++				if (isRootSystem) billingTextSpan = undefined;
++				parseValue(collect && !excluded, isRootSystem);
++			}
++			const memberEnd = pos;
++			skipWhitespace();
++			let commaAfter = -1;
++			if (consume(",")) commaAfter = pos - 1;
++			members.push({
++				start: memberStart,
++				end: memberEnd,
++				commaBefore,
++				commaAfter,
++				excluded,
++			});
++			if (commaAfter >= 0) {
++				commaBefore = commaAfter;
++				continue;
++			}
++			if (!consume("}")) throw new Error("Claude Code cch input is missing an object end");
++			break;
++		}
++		if (collect) {
++			let index = 0;
++			while (index < members.length) {
++				if (!members[index].excluded) {
++					index++;
++					continue;
++				}
++				let last = index;
++				while (last + 1 < members.length && members[last + 1].excluded) last++;
++				if (last + 1 < members.length) {
++					edits.push({ start: members[index].start, end: members[last].commaAfter + 1 });
++				} else if (index > 0 && last > index) {
++					edits.push({ start: members[index].start, end: members[last].end });
++				} else if (index > 0) {
++					edits.push({ start: members[index].commaBefore, end: members[last].end });
++				} else {
++					edits.push({ start: members[index].start, end: members[last].end });
++				}
++				index = last + 1;
++			}
++		}
++	}
++
++	skipWhitespace();
++	if (body[pos] !== "{") throw new Error("Claude Code cch input root is not a JSON object");
++	parseObject(true, true, false);
++	skipWhitespace();
++	if (pos !== body.length) throw new Error("Claude Code cch input has trailing JSON data");
++	edits.sort((a, b) => a.start - b.start);
++	let normalized = "";
++	let cursor = 0;
++	for (const edit of edits) {
++		normalized += body.slice(cursor, edit.start);
++		cursor = edit.end;
++	}
++	return { hashInput: normalized + body.slice(cursor), billingTextSpan };
++}
++
+ export function patchClaudeCodeCch(serializedBody: string): string {
+ 	let body: Record<string, unknown>;
+ 	try {
+@@ -137,14 +290,20 @@ export function patchClaudeCodeCch(serializedBody: string): string {
+ 		if (/; cch=[0-9a-f]{5};$/u.test(billingBlock.text)) return serializedBody;
+ 		throw new Error("Claude Code OAuth request has an invalid cch billing value");
+ 	}
+-	if (typeof body.model !== "string" || !("max_tokens" in body)) {
+-		throw new Error("Claude Code OAuth request is missing model or max_tokens");
++
++	const { hashInput, billingTextSpan } = scanCchBody(serializedBody);
++	const rawBilling = billingTextSpan ? serializedBody.slice(billingTextSpan[0], billingTextSpan[1]) : undefined;
++	const placeholderOffset = rawBilling?.indexOf(CCH_PLACEHOLDER) ?? -1;
++	if (billingTextSpan && placeholderOffset >= 0) {
++		const hash = xxHash64(new TextEncoder().encode(hashInput), CCH_SEED);
++		const cch = (hash & 0xfffffn).toString(16).padStart(5, "0");
++		const start = billingTextSpan[0] + placeholderOffset;
++		return `${serializedBody.slice(0, start)}cch=${cch}${serializedBody.slice(start + CCH_PLACEHOLDER.length)}`;
+ 	}
+ 
+-	const normalized = structuredClone(body);
+-	normalized.model = "";
+-	delete normalized.max_tokens;
+-	const hash = xxHash64(new TextEncoder().encode(JSON.stringify(normalized)), CCH_SEED);
++	const canonical = JSON.stringify(body);
++	const canonicalScan = scanCchBody(canonical);
++	const hash = xxHash64(new TextEncoder().encode(canonicalScan.hashInput), CCH_SEED);
+ 	const cch = (hash & 0xfffffn).toString(16).padStart(5, "0");
+ 	billingBlock.text = billingBlock.text.replace(CCH_PLACEHOLDER, `cch=${cch}`);
+ 	return JSON.stringify(body);
+diff --git a/packages/ai/test/anthropic-claude-code.test.ts b/packages/ai/test/anthropic-claude-code.test.ts
+index 4da2126f8..f450ad4a9 100644
+--- a/packages/ai/test/anthropic-claude-code.test.ts
++++ b/packages/ai/test/anthropic-claude-code.test.ts
+@@ -52,6 +52,44 @@ describe("Claude Code Anthropic request compatibility", () => {
+ 		expect(patched.tools).toEqual(body.tools);
+ 	});
+ 
++	it("matches native Claude Code cch oracle vectors for nested models and excluded keys", () => {
++		const billingCli = "x-anthropic-billing-header: cc_version=2.1.295.8a8; cc_entrypoint=cli; cch=00000;";
++		const vectors = [
++			{
++				cch: "6c48a",
++				body: JSON.stringify({
++					model: "claude-sonnet-4-5",
++					max_tokens: 32,
++					system: [{ type: "text", text: billingCli }],
++					messages: [{ role: "user", content: [{ type: "text", text: "nested", model: "NESTEDSECRET" }] }],
++				}),
++			},
++			{
++				cch: "cafd5",
++				body: JSON.stringify({
++					model: "claude-sonnet-4-5",
++					messages: [{ role: "user", content: "b" }],
++					fallbacks: [{ model: "a" }],
++					fallback_credit_token: "tok",
++					system: [{ type: "text", text: billingCli }],
++					tools: [{ name: "t", model: "m" }],
++					max_tokens: 64,
++				}),
++			},
++			{
++				cch: "f780f",
++				body: JSON.stringify({
++					model: "claude-sonnet-4-5",
++					system: [{ type: "text", text: billingCli }],
++					messages: [{ role: "user", content: "f" }],
++					fallbacks: [],
++					max_tokens: 64,
++				}),
++			},
++		];
++		for (const vector of vectors) expect(patchClaudeCodeCch(vector.body)).toContain(`cch=${vector.cch};`);
++	});
++
+ 	it("patches the final SDK body and generates a request UUID", async () => {
+ 		const body =
+ 			'{"model":"claude-opus-5","messages":[],"max_tokens":1,"stream":true,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.224.000; cc_entrypoint=sdk-cli; cch=00000;"}]}';
+-- 
+2.56.1
+
