@@ -2,6 +2,8 @@ import { describe, expect, test } from "vitest";
 import {
 	cchHashInput,
 	patchClaudeCodeCch,
+	XxHash64Hasher,
+	xxHash64,
 } from "../src/claude-code-protocol.ts";
 
 // cch oracle values produced by the claude-code 2.1.295 native engine.
@@ -214,5 +216,39 @@ describe("patchClaudeCodeCch against native oracle values", () => {
 		);
 		expect(cchHashInput('{"max_tokens":1,"fallbacks":[]}')).toBe("{}");
 		expect(cchHashInput('{"max_tokens":1,"a":2}')).toBe('{"a":2}');
+	});
+
+	test("streaming XxHash64Hasher matches xxHash64 across arbitrary chunk boundaries", () => {
+		const encoder = new TextEncoder();
+		const seed = 0x4d659218e32a3268n;
+		const payload = encoder.encode("The quick brown fox jumps over the lazy dog. ".repeat(17));
+		const expected = xxHash64(payload, seed);
+		for (const chunkSize of [1, 3, 7, 16, 31, 32, 33, 64, 128]) {
+			const hasher = new XxHash64Hasher(seed);
+			for (let offset = 0; offset < payload.length; offset += chunkSize) {
+				hasher.update(payload.subarray(offset, offset + chunkSize));
+			}
+			expect(hasher.digest()).toBe(expected);
+		}
+	});
+
+	test("rejects malformed JSON and missing or invalid billing blocks", () => {
+		expect(() => patchClaudeCodeCch("not json")).toThrow(
+			"Pi Black expected the Anthropic SDK to serialize a JSON object",
+		);
+		expect(() => patchClaudeCodeCch("[]")).toThrow(
+			"Pi Black expected the Anthropic SDK to serialize a JSON object",
+		);
+		expect(() => patchClaudeCodeCch('{"model":"claude"}')).toThrow(
+			"Pi Black OAuth request is missing the billing system block",
+		);
+		expect(() =>
+			patchClaudeCodeCch('{"system":[{"type":"text","text":"other"}]}'),
+		).toThrow("Pi Black OAuth request has an invalid billing block");
+		expect(() =>
+			patchClaudeCodeCch(
+				'{"system":[{"type":"text","text":"x-anthropic-billing-header: bad"}]}',
+			),
+		).toThrow("Pi Black OAuth request has an invalid cch billing value");
 	});
 });

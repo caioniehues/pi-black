@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -12,6 +12,8 @@ import type {
 export const CLAUDE_CODE_VERSION = "2.1.332";
 export const CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
 
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+const ENTRYPOINT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/u;
 const CCH_PLACEHOLDER = "cch=00000";
 const CCH_SEED = 0x4d659218e32a3268n;
 const MASK_64 = 0xffffffffffffffffn;
@@ -24,11 +26,22 @@ const AGENT_SDK_SYSTEM_PROMPT =
 	"You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 const LEGACY_PI_OAUTH_SYSTEM_PROMPT =
 	"You are Claude Code, Anthropic's official CLI for Claude.";
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 export interface ClaudeCodeIdentity {
 	deviceId: string;
 	accountUuid: string;
 }
+
+export type ClaudeCodeIdentitySource =
+	| ClaudeCodeIdentity
+	| undefined
+	| Promise<ClaudeCodeIdentity | undefined>
+	| (() =>
+			| ClaudeCodeIdentity
+			| undefined
+			| Promise<ClaudeCodeIdentity | undefined>);
 
 interface JsonObject {
 	[key: string]: unknown;
@@ -36,6 +49,22 @@ interface JsonObject {
 
 function isObject(value: unknown): value is JsonObject {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function resolveClaudeCodeVersion(
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	const override = env.PI_BLACK_CLAUDE_CODE_VERSION?.trim();
+	return override && SEMVER_RE.test(override) ? override : CLAUDE_CODE_VERSION;
+}
+
+export function resolveClaudeCodeEntrypoint(
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	const override = env.PI_BLACK_CLAUDE_CODE_ENTRYPOINT?.trim();
+	return override && ENTRYPOINT_RE.test(override)
+		? override
+		: CLAUDE_CODE_ENTRYPOINT;
 }
 
 function rotateLeft(value: bigint, bits: bigint): bigint {
@@ -66,59 +95,106 @@ function mergeRound(accumulator: bigint, value: bigint): bigint {
 	return ((accumulator ^ round(0n, value)) * PRIME64_1 + PRIME64_4) & MASK_64;
 }
 
-export function xxHash64(bytes: Uint8Array, seed = 0n): bigint {
-	let offset = 0;
-	let hash: bigint;
+export class XxHash64Hasher {
+	private readonly seed: bigint;
+	private v1: bigint;
+	private v2: bigint;
+	private v3: bigint;
+	private v4: bigint;
+	private totalLength = 0n;
+	private readonly buffer = new Uint8Array(32);
+	private buffered = 0;
 
-	if (bytes.length >= 32) {
-		let v1 = (seed + PRIME64_1 + PRIME64_2) & MASK_64;
-		let v2 = (seed + PRIME64_2) & MASK_64;
-		let v3 = seed & MASK_64;
-		let v4 = (seed - PRIME64_1) & MASK_64;
-		while (offset <= bytes.length - 32) {
-			v1 = round(v1, readUint64LE(bytes, offset));
-			v2 = round(v2, readUint64LE(bytes, offset + 8));
-			v3 = round(v3, readUint64LE(bytes, offset + 16));
-			v4 = round(v4, readUint64LE(bytes, offset + 24));
+	constructor(seed = 0n) {
+		this.seed = seed & MASK_64;
+		this.v1 = (this.seed + PRIME64_1 + PRIME64_2) & MASK_64;
+		this.v2 = (this.seed + PRIME64_2) & MASK_64;
+		this.v3 = this.seed;
+		this.v4 = (this.seed - PRIME64_1) & MASK_64;
+	}
+
+	update(chunk: Uint8Array): this {
+		if (chunk.length === 0) return this;
+		this.totalLength += BigInt(chunk.length);
+		let offset = 0;
+
+		if (this.buffered > 0) {
+			const fill = Math.min(32 - this.buffered, chunk.length);
+			this.buffer.set(chunk.subarray(0, fill), this.buffered);
+			this.buffered += fill;
+			offset += fill;
+			if (this.buffered === 32) {
+				this.v1 = round(this.v1, readUint64LE(this.buffer, 0));
+				this.v2 = round(this.v2, readUint64LE(this.buffer, 8));
+				this.v3 = round(this.v3, readUint64LE(this.buffer, 16));
+				this.v4 = round(this.v4, readUint64LE(this.buffer, 24));
+				this.buffered = 0;
+			}
+		}
+
+		while (offset <= chunk.length - 32) {
+			this.v1 = round(this.v1, readUint64LE(chunk, offset));
+			this.v2 = round(this.v2, readUint64LE(chunk, offset + 8));
+			this.v3 = round(this.v3, readUint64LE(chunk, offset + 16));
+			this.v4 = round(this.v4, readUint64LE(chunk, offset + 24));
 			offset += 32;
 		}
-		hash =
-			(rotateLeft(v1, 1n) +
-				rotateLeft(v2, 7n) +
-				rotateLeft(v3, 12n) +
-				rotateLeft(v4, 18n)) &
-			MASK_64;
-		hash = mergeRound(hash, v1);
-		hash = mergeRound(hash, v2);
-		hash = mergeRound(hash, v3);
-		hash = mergeRound(hash, v4);
-	} else {
-		hash = (seed + PRIME64_5) & MASK_64;
+
+		if (offset < chunk.length) {
+			const remaining = chunk.length - offset;
+			this.buffer.set(chunk.subarray(offset), 0);
+			this.buffered = remaining;
+		}
+
+		return this;
 	}
 
-	hash = (hash + BigInt(bytes.length)) & MASK_64;
-	while (offset <= bytes.length - 8) {
-		const lane = round(0n, readUint64LE(bytes, offset));
-		hash = (rotateLeft(hash ^ lane, 27n) * PRIME64_1 + PRIME64_4) & MASK_64;
-		offset += 8;
-	}
-	if (offset <= bytes.length - 4) {
-		hash ^= readUint32LE(bytes, offset) * PRIME64_1;
-		hash = (rotateLeft(hash, 23n) * PRIME64_2 + PRIME64_3) & MASK_64;
-		offset += 4;
-	}
-	while (offset < bytes.length) {
-		hash ^= BigInt(bytes[offset]) * PRIME64_5;
-		hash = (rotateLeft(hash, 11n) * PRIME64_1) & MASK_64;
-		offset++;
-	}
+	digest(): bigint {
+		let hash: bigint;
+		if (this.totalLength >= 32n) {
+			hash =
+				(rotateLeft(this.v1, 1n) +
+					rotateLeft(this.v2, 7n) +
+					rotateLeft(this.v3, 12n) +
+					rotateLeft(this.v4, 18n)) &
+				MASK_64;
+			hash = mergeRound(hash, this.v1);
+			hash = mergeRound(hash, this.v2);
+			hash = mergeRound(hash, this.v3);
+			hash = mergeRound(hash, this.v4);
+		} else {
+			hash = (this.seed + PRIME64_5) & MASK_64;
+		}
 
-	hash ^= hash >> 33n;
-	hash = (hash * PRIME64_2) & MASK_64;
-	hash ^= hash >> 29n;
-	hash = (hash * PRIME64_3) & MASK_64;
-	hash ^= hash >> 32n;
-	return hash & MASK_64;
+		hash = (hash + this.totalLength) & MASK_64;
+		let offset = 0;
+		while (offset <= this.buffered - 8) {
+			const lane = round(0n, readUint64LE(this.buffer, offset));
+			hash = (rotateLeft(hash ^ lane, 27n) * PRIME64_1 + PRIME64_4) & MASK_64;
+			offset += 8;
+		}
+		if (offset <= this.buffered - 4) {
+			hash ^= readUint32LE(this.buffer, offset) * PRIME64_1;
+			hash = (rotateLeft(hash, 23n) * PRIME64_2 + PRIME64_3) & MASK_64;
+			offset += 4;
+		}
+		while (offset < this.buffered) {
+			hash ^= BigInt(this.buffer[offset]) * PRIME64_5;
+			hash = (rotateLeft(hash, 11n) * PRIME64_1) & MASK_64;
+			offset++;
+		}
+
+		hash ^= hash >> 33n;
+		hash = (hash * PRIME64_2) & MASK_64;
+		hash ^= hash >> 29n;
+		hash = (hash * PRIME64_3) & MASK_64;
+		hash ^= hash >> 32n;
+		return hash & MASK_64;
+	}
+}
+
+export function xxHash64(bytes: Uint8Array, seed = 0n): bigint {
+	return new XxHash64Hasher(seed).update(bytes).digest();
 }
 
 function firstUserPrompt(messages: Message[]): string {
@@ -141,21 +217,22 @@ function bytesToHex(bytes: Uint8Array): string {
 
 export async function claudeCodeVersionFingerprint(
 	messages: Message[],
+	version = resolveClaudeCodeVersion(),
 ): Promise<string> {
 	const prompt = firstUserPrompt(messages);
 	const selected = [4, 7, 20].map((index) => prompt[index] || "0").join("");
-	const input = new TextEncoder().encode(
-		`59cf53e54c78${selected}${CLAUDE_CODE_VERSION}`,
-	);
+	const input = TEXT_ENCODER.encode(`59cf53e54c78${selected}${version}`);
 	const digest = await crypto.subtle.digest("SHA-256", input);
 	return bytesToHex(new Uint8Array(digest)).slice(0, 3);
 }
 
 export async function buildClaudeCodeBillingHeader(
 	messages: Message[],
+	version = resolveClaudeCodeVersion(),
+	entrypoint = resolveClaudeCodeEntrypoint(),
 ): Promise<string> {
-	const fingerprint = await claudeCodeVersionFingerprint(messages);
-	return `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.${fingerprint}; cc_entrypoint=${CLAUDE_CODE_ENTRYPOINT}; ${CCH_PLACEHOLDER};`;
+	const fingerprint = await claudeCodeVersionFingerprint(messages, version);
+	return `x-anthropic-billing-header: cc_version=${version}.${fingerprint}; cc_entrypoint=${entrypoint}; ${CCH_PLACEHOLDER};`;
 }
 
 export function parseClaudeCodeIdentity(
@@ -201,6 +278,61 @@ export async function discoverClaudeCodeIdentity(
 	} catch {
 		return undefined;
 	}
+}
+
+export function createIdentityResolver(
+	env: NodeJS.ProcessEnv = process.env,
+	configPath?: string,
+): () => Promise<ClaudeCodeIdentity | undefined> {
+	let cachedPath: string | undefined;
+	let cachedMtimeMs: number | undefined;
+	let cachedSize: number | undefined;
+	let cachedIdentity: ClaudeCodeIdentity | undefined;
+
+	return async () => {
+		const deviceId = env.CLAUDE_CODE_DEVICE_ID;
+		const accountUuid = env.CLAUDE_CODE_ACCOUNT_UUID;
+		if (deviceId && accountUuid) {
+			const fromEnvironment = parseClaudeCodeIdentity({
+				userID: deviceId,
+				oauthAccount: { accountUuid },
+			});
+			if (fromEnvironment) return fromEnvironment;
+		}
+
+		const path =
+			configPath ?? join(env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
+		try {
+			const info = await stat(path);
+			if (
+				path === cachedPath &&
+				info.mtimeMs === cachedMtimeMs &&
+				info.size === cachedSize
+			) {
+				return cachedIdentity;
+			}
+			const parsed = parseClaudeCodeIdentity(
+				JSON.parse(await readFile(path, "utf8")),
+			);
+			cachedPath = path;
+			cachedMtimeMs = info.mtimeMs;
+			cachedSize = info.size;
+			cachedIdentity = parsed;
+			return parsed;
+		} catch {
+			cachedPath = undefined;
+			cachedMtimeMs = undefined;
+			cachedSize = undefined;
+			cachedIdentity = undefined;
+			return undefined;
+		}
+	};
+}
+
+async function resolveIdentity(
+	source: ClaudeCodeIdentitySource,
+): Promise<ClaudeCodeIdentity | undefined> {
+	return typeof source === "function" ? await source() : await source;
 }
 
 export async function transformClaudeCodePayload(
@@ -253,8 +385,13 @@ const CCH_EXCLUDED_KEYS = new Set([
 	'"fallback_credit_token"',
 ]);
 
+interface CchEdit {
+	start: number;
+	end: number;
+}
+
 interface CchScanResult {
-	hashInput: string;
+	edits: CchEdit[];
 	billingTextSpan: [number, number] | undefined;
 }
 
@@ -265,9 +402,9 @@ interface CchScanResult {
 // of two or more excluded members keeps the preceding comma). Everything else
 // stays byte-identical, so unusual escapes or number spellings never change the
 // hash. Also locates the raw string span of root `system[0].text` so patching
-// can replace the placeholder in-place without re-serializing the body.
-function scanCchBody(body: string): CchScanResult {
-	const edits: Array<{ start: number; end: number }> = [];
+// can replace the placeholder in-place without full-body JSON.parse/stringify.
+function scanCchBody(body: string, requireRootObject = false): CchScanResult {
+	const edits: CchEdit[] = [];
 	let billingTextSpan: [number, number] | undefined;
 	let pos = 0;
 
@@ -412,45 +549,71 @@ function scanCchBody(body: string): CchScanResult {
 
 	skipWhitespace();
 	if (body[pos] === "{") parseObject(true, true, false);
+	else if (requireRootObject)
+		throw new Error("Pi Black cch input root is not a JSON object");
 	else parseValue(true, false);
 	skipWhitespace();
 	if (pos !== body.length)
 		throw new Error("Pi Black cch input has trailing JSON data");
 	edits.sort((a, b) => a.start - b.start);
+	return { edits, billingTextSpan };
+}
+
+function hashBodyWithEdits(body: string, edits: CchEdit[]): string {
+	const hasher = new XxHash64Hasher(CCH_SEED);
+	let cursor = 0;
+	for (const edit of edits) {
+		if (edit.start > cursor)
+			hasher.update(TEXT_ENCODER.encode(body.slice(cursor, edit.start)));
+		cursor = edit.end;
+	}
+	if (cursor < body.length)
+		hasher.update(TEXT_ENCODER.encode(body.slice(cursor)));
+	return (hasher.digest() & 0xfffffn).toString(16).padStart(5, "0");
+}
+
+export function cchHashInput(body: string): string {
+	const { edits } = scanCchBody(body);
 	let normalized = "";
 	let cursor = 0;
 	for (const edit of edits) {
 		normalized += body.slice(cursor, edit.start);
 		cursor = edit.end;
 	}
-	return { hashInput: normalized + body.slice(cursor), billingTextSpan };
-}
-
-export function cchHashInput(body: string): string {
-	return scanCchBody(body).hashInput;
+	return normalized + body.slice(cursor);
 }
 
 export function patchClaudeCodeCch(serializedBody: string): string {
-	let body: JsonObject;
+	let scan: CchScanResult;
 	try {
-		const parsed = JSON.parse(serializedBody);
-		if (!isObject(parsed)) throw new Error("not an object");
-		body = parsed;
+		scan = scanCchBody(serializedBody, true);
 	} catch {
 		throw new Error(
 			"Pi Black expected the Anthropic SDK to serialize a JSON object",
 		);
 	}
-	if (
-		!Array.isArray(body.system) ||
-		!isObject(body.system[0]) ||
-		typeof body.system[0].text !== "string"
-	) {
+
+	if (!scan.billingTextSpan) {
 		throw new Error(
 			"Pi Black OAuth request is missing the billing system block",
 		);
 	}
-	const billingText = body.system[0].text;
+
+	const rawBilling = serializedBody.slice(
+		scan.billingTextSpan[0],
+		scan.billingTextSpan[1],
+	);
+	let billingText: string;
+	try {
+		const parsed = JSON.parse(rawBilling);
+		if (typeof parsed !== "string") throw new Error("not a string");
+		billingText = parsed;
+	} catch {
+		throw new Error(
+			"Pi Black expected the Anthropic SDK to serialize a JSON object",
+		);
+	}
+
 	if (!billingText.startsWith("x-anthropic-billing-header: ")) {
 		throw new Error("Pi Black OAuth request has an invalid billing block");
 	}
@@ -459,23 +622,22 @@ export function patchClaudeCodeCch(serializedBody: string): string {
 		throw new Error("Pi Black OAuth request has an invalid cch billing value");
 	}
 
-	const { hashInput, billingTextSpan } = scanCchBody(serializedBody);
-	const rawBilling = billingTextSpan
-		? serializedBody.slice(billingTextSpan[0], billingTextSpan[1])
-		: undefined;
-	const placeholderOffset = rawBilling?.indexOf(CCH_PLACEHOLDER) ?? -1;
-	if (billingTextSpan && placeholderOffset >= 0) {
-		const hash = xxHash64(new TextEncoder().encode(hashInput), CCH_SEED);
-		const cch = (hash & 0xfffffn).toString(16).padStart(5, "0");
-		const start = billingTextSpan[0] + placeholderOffset;
+	const placeholderOffset = rawBilling.indexOf(CCH_PLACEHOLDER);
+	if (placeholderOffset >= 0) {
+		const cch = hashBodyWithEdits(serializedBody, scan.edits);
+		const start = scan.billingTextSpan[0] + placeholderOffset;
 		return `${serializedBody.slice(0, start)}cch=${cch}${serializedBody.slice(start + CCH_PLACEHOLDER.length)}`;
 	}
 
+	// Fallback when cch=00000 was unicode-escaped inside system[0].text.
+	const body = JSON.parse(serializedBody) as JsonObject;
 	const canonical = JSON.stringify(body);
-	const { hashInput: canonicalHashInput } = scanCchBody(canonical);
-	const hash = xxHash64(new TextEncoder().encode(canonicalHashInput), CCH_SEED);
-	const cch = (hash & 0xfffffn).toString(16).padStart(5, "0");
-	body.system[0].text = billingText.replace(CCH_PLACEHOLDER, `cch=${cch}`);
+	const canonicalScan = scanCchBody(canonical, true);
+	const cch = hashBodyWithEdits(canonical, canonicalScan.edits);
+	(body.system as Array<JsonObject>)[0].text = billingText.replace(
+		CCH_PLACEHOLDER,
+		`cch=${cch}`,
+	);
 	return JSON.stringify(body);
 }
 
@@ -493,6 +655,15 @@ function requestHeaders(
 	return headers;
 }
 
+function decodeRequestBody(
+	body: BodyInit | null | undefined,
+): string | undefined {
+	if (typeof body === "string") return body;
+	if (body instanceof ArrayBuffer) return TEXT_DECODER.decode(body);
+	if (ArrayBuffer.isView(body)) return TEXT_DECODER.decode(body);
+	return undefined;
+}
+
 export function createClaudeCodeFetch(
 	fetchImplementation: FetchFunction,
 ): FetchFunction {
@@ -501,11 +672,12 @@ export function createClaudeCodeFetch(
 		if (!headers.has("x-client-request-id"))
 			headers.set("x-client-request-id", crypto.randomUUID());
 
-		if (typeof init?.body === "string") {
+		const decodedBody = decodeRequestBody(init?.body);
+		if (decodedBody !== undefined) {
 			return fetchImplementation(input, {
 				...init,
 				headers,
-				body: patchClaudeCodeCch(init.body),
+				body: patchClaudeCodeCch(decodedBody),
 			});
 		}
 		if (input instanceof Request) {
@@ -524,12 +696,30 @@ export function createClaudeCodeFetch(
 
 export function claudeCodeHeaders(
 	sessionId: string | undefined,
+	version = resolveClaudeCodeVersion(),
+	entrypoint = resolveClaudeCodeEntrypoint(),
 ): ProviderHeaders {
 	return {
-		"user-agent": `claude-cli/${CLAUDE_CODE_VERSION} (external, ${CLAUDE_CODE_ENTRYPOINT})`,
+		"user-agent": `claude-cli/${version} (external, ${entrypoint})`,
 		"x-app": "cli",
 		...(sessionId ? { "x-claude-code-session-id": sessionId } : {}),
 	};
+}
+
+function mergeHeadersCaseInsensitive(
+	base: ProviderHeaders | undefined,
+	overrides: ProviderHeaders,
+): ProviderHeaders {
+	const overrideKeys = new Set(
+		Object.keys(overrides).map((key) => key.toLowerCase()),
+	);
+	const merged: ProviderHeaders = {};
+	if (base) {
+		for (const [key, value] of Object.entries(base)) {
+			if (!overrideKeys.has(key.toLowerCase())) merged[key] = value;
+		}
+	}
+	return { ...merged, ...overrides };
 }
 
 export function isAnthropicOAuthToken(apiKey: string | undefined): boolean {
@@ -539,16 +729,16 @@ export function isAnthropicOAuthToken(apiKey: string | undefined): boolean {
 export function mergeClaudeCodeOptions<T extends StreamOptions>(
 	options: T,
 	context: Context,
-	identity:
-		| ClaudeCodeIdentity
-		| undefined
-		| Promise<ClaudeCodeIdentity | undefined>,
+	identity: ClaudeCodeIdentitySource,
 ): T {
 	const originalOnPayload = options.onPayload;
 	const transport = options.fetch ?? globalThis.fetch;
 	return {
 		...options,
-		headers: { ...options.headers, ...claudeCodeHeaders(options.sessionId) },
+		headers: mergeHeadersCaseInsensitive(
+			options.headers,
+			claudeCodeHeaders(options.sessionId),
+		),
 		fetch: createClaudeCodeFetch(transport),
 		onPayload: async (payload, model) => {
 			const prior = await originalOnPayload?.(payload, model);
@@ -556,7 +746,7 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 				prior ?? payload,
 				context,
 				options.sessionId,
-				await identity,
+				await resolveIdentity(identity),
 			);
 		},
 	};

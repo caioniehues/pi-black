@@ -44,7 +44,12 @@ The package replaces only the built-in Anthropic provider implementation and onl
 
 ## Identity discovery
 
-No identity environment variables are required. When Claude Code state exists, Pi Black reads the installation ID and account UUID from `~/.claude.json` (or the location selected by `CLAUDE_CONFIG_DIR`) in memory and adds matching request metadata. It does not copy, print, or persist those values.
+No identity environment variables are required. When Claude Code state exists, Pi Black reads the installation ID and account UUID from `~/.claude.json` (or the location selected by `CLAUDE_CONFIG_DIR`) in memory and adds matching request metadata. It re-checks file metadata lazily so signing into Claude Code after starting Pi is picked up without a restart, and it never copies, prints, or persists those values.
+
+Optional environment overrides for protocol maintenance:
+
+- `PI_BLACK_CLAUDE_CODE_VERSION`: overrides the advertised Claude Code semver (default `2.1.332`; invalid values are ignored).
+- `PI_BLACK_CLAUDE_CODE_ENTRYPOINT`: overrides the `cc_entrypoint` identifier (default `sdk-cli`; invalid values are ignored).
 
 Current subscription routing also works when that optional metadata is unavailable, as demonstrated by the standalone Pi Black binary with no identity variables in its environment.
 

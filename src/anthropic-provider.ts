@@ -7,8 +7,8 @@ import type {
 	TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
-	type ClaudeCodeIdentity,
-	discoverClaudeCodeIdentity,
+	type ClaudeCodeIdentitySource,
+	createIdentityResolver,
 	isAnthropicOAuthToken,
 	mergeClaudeCodeOptions,
 } from "./claude-code-protocol.ts";
@@ -25,10 +25,7 @@ function withoutMessageThreads<T extends Api>(model: Model<T>): Model<T> {
 
 export function wrapAnthropicProvider(
 	provider: Provider,
-	identity:
-		| ClaudeCodeIdentity
-		| undefined
-		| Promise<ClaudeCodeIdentity | undefined> = discoverClaudeCodeIdentity(),
+	identity: ClaudeCodeIdentitySource = createIdentityResolver(),
 ): Provider {
 	if (provider.id !== "anthropic")
 		throw new Error(`Pi Black cannot wrap provider "${provider.id}"`);

@@ -5,12 +5,17 @@ import type { Context, Message } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	buildClaudeCodeBillingHeader,
+	CLAUDE_CODE_ENTRYPOINT,
 	CLAUDE_CODE_VERSION,
+	claudeCodeHeaders,
 	claudeCodeVersionFingerprint,
 	createClaudeCodeFetch,
+	createIdentityResolver,
 	discoverClaudeCodeIdentity,
 	parseClaudeCodeIdentity,
 	patchClaudeCodeCch,
+	resolveClaudeCodeEntrypoint,
+	resolveClaudeCodeVersion,
 	transformClaudeCodePayload,
 	xxHash64,
 } from "../src/claude-code-protocol.ts";
@@ -243,5 +248,91 @@ describe("Claude Code protocol", () => {
 		const headers = new Headers(init?.headers);
 		expect(headers.get("x-client-request-id")).toMatch(/^[0-9a-f-]{36}$/u);
 		expect(headers.get("authorization")).toBe("Bearer secret");
+	});
+
+	it("patches Uint8Array and ArrayBuffer request bodies", async () => {
+		const body = JSON.stringify({
+			model: "claude-opus-5",
+			messages: [],
+			max_tokens: 1,
+			stream: true,
+			system: [
+				{
+					type: "text",
+					text: "x-anthropic-billing-header: cc_version=2.1.224.000; cc_entrypoint=sdk-cli; cch=00000;",
+				},
+			],
+		});
+		const encoded = encoder.encode(body);
+		const transport = vi.fn<typeof fetch>(
+			async () => new Response(null, { status: 200 }),
+		);
+		const wrapped = createClaudeCodeFetch(transport);
+		await wrapped("https://api.anthropic.com/v1/messages", {
+			method: "POST",
+			body: encoded,
+		});
+		await wrapped("https://api.anthropic.com/v1/messages", {
+			method: "POST",
+			body: encoded.buffer.slice(
+				encoded.byteOffset,
+				encoded.byteOffset + encoded.byteLength,
+			),
+		});
+
+		expect(String(transport.mock.calls[0][1]?.body)).toMatch(/cch=[0-9a-f]{5}/u);
+		expect(String(transport.mock.calls[1][1]?.body)).toMatch(/cch=[0-9a-f]{5}/u);
+	});
+
+	it("re-discovers identity when Claude Code state appears or changes", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-black-"));
+		temporaryDirectories.push(root);
+		const path = join(root, ".claude.json");
+		const resolve = createIdentityResolver({}, path);
+
+		expect(await resolve()).toBeUndefined();
+
+		await writeFile(
+			path,
+			JSON.stringify({ userID: deviceId, oauthAccount: { accountUuid } }),
+		);
+		expect(await resolve()).toEqual({ deviceId, accountUuid });
+
+		const nextDeviceId = "a".repeat(64);
+		await writeFile(
+			path,
+			JSON.stringify({
+				userID: nextDeviceId,
+				oauthAccount: { accountUuid },
+				extra: "force-size-change",
+			}),
+		);
+		expect(await resolve()).toEqual({ deviceId: nextDeviceId, accountUuid });
+	});
+
+	it("supports validated Claude Code version and entrypoint overrides", () => {
+		expect(resolveClaudeCodeVersion({})).toBe(CLAUDE_CODE_VERSION);
+		expect(
+			resolveClaudeCodeVersion({ PI_BLACK_CLAUDE_CODE_VERSION: "2.2.0" }),
+		).toBe("2.2.0");
+		expect(
+			resolveClaudeCodeVersion({ PI_BLACK_CLAUDE_CODE_VERSION: "bad;header" }),
+		).toBe(CLAUDE_CODE_VERSION);
+
+		expect(resolveClaudeCodeEntrypoint({})).toBe(CLAUDE_CODE_ENTRYPOINT);
+		expect(
+			resolveClaudeCodeEntrypoint({ PI_BLACK_CLAUDE_CODE_ENTRYPOINT: "cli" }),
+		).toBe("cli");
+		expect(
+			resolveClaudeCodeEntrypoint({
+				PI_BLACK_CLAUDE_CODE_ENTRYPOINT: "INVALID SPACE",
+			}),
+		).toBe(CLAUDE_CODE_ENTRYPOINT);
+
+		expect(claudeCodeHeaders("sess", "2.2.0", "cli")).toEqual({
+			"user-agent": "claude-cli/2.2.0 (external, cli)",
+			"x-app": "cli",
+			"x-claude-code-session-id": "sess",
+		});
 	});
 });

@@ -140,4 +140,25 @@ describe("Anthropic provider wrapper", () => {
 			"x-claude-code-session-id": "11111111-2222-4333-8444-555555555555",
 		});
 	});
+
+	it("overrides differently-cased Claude Code headers without duplicates", () => {
+		const fake = fakeProvider();
+		const wrapped = wrapAnthropicProvider(fake.provider, undefined);
+		wrapped.streamSimple(model, context, {
+			apiKey: "sk-ant-oat-test",
+			sessionId: "11111111-2222-4333-8444-555555555555",
+			headers: {
+				"User-Agent": "custom-agent",
+				"X-App": "other",
+				"X-Custom": "keep",
+			},
+		});
+		const headers = fake.getSimpleOptions()?.headers;
+		expect(headers).toEqual({
+			"X-Custom": "keep",
+			"user-agent": `claude-cli/${CLAUDE_CODE_VERSION} (external, sdk-cli)`,
+			"x-app": "cli",
+			"x-claude-code-session-id": "11111111-2222-4333-8444-555555555555",
+		});
+	});
 });
