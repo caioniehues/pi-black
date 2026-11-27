@@ -2,7 +2,7 @@
 
 set -u
 
-REPOSITORY="paoloanzn/pi-black"
+REPOSITORY="caioniehues/pi-black"
 RELEASES_BASE_URL="${PI_BLACK_RELEASES_URL:-https://github.com/${REPOSITORY}/releases/latest/download}"
 case "$0" in
   */*) launcher_path="$0" ;;

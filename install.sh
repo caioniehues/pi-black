@@ -2,7 +2,7 @@
 
 set -eu
 
-REPOSITORY="paoloanzn/pi-black"
+REPOSITORY="caioniehues/pi-black"
 RELEASE="${PI_BLACK_RELEASE:-latest}"
 INSTALL_DIR="${PI_BLACK_INSTALL_DIR:-$HOME/.local/bin}"
 COMMAND_PATH="$INSTALL_DIR/pi-black"

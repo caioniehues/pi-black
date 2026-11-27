@@ -4,6 +4,8 @@ Use your Claude Max (or Pro) subscription with Pi.
 
 Pi Black is an unofficial Pi package that routes Anthropic OAuth requests through your existing Claude subscription usage by applying Claude Code 2.1.332 request conventions. The existing source patch and standalone-binary build system remain available as a fallback.
 
+This is a fork of [`paoloanzn/pi-black`](https://github.com/paoloanzn/pi-black). On top of upstream it uses the interactive `cli` entrypoint by default, computes `cch` with Claude Code's native byte-level hash view, re-reads `~/.claude.json` identity without a restart, and accepts version and entrypoint overrides (patch `0006` carries the same changes into the standalone build). Every install command below uses this fork.
+
 ## Install
 
 Pi Black has three independently versioned compatibility surfaces:
@@ -17,7 +19,7 @@ Pi Black has three independently versioned compatibility surfaces:
 The Pi package requires Pi 1.6.0 or newer, with no upper version limit. Future Pi releases are trusted until an incompatibility is identified; the package peer dependencies are `"*"` because Pi supplies its core packages at runtime.
 
 ```sh
-pi install git:github.com/paoloanzn/pi-black
+pi install git:github.com/caioniehues/pi-black
 ```
 
 Pi checks unpinned Git packages for updates in the background. When a newer Pi Black commit is available, Pi displays a package-update notice; apply it with:
@@ -29,7 +31,7 @@ pi update --extensions
 For a reproducible install, pin a release tag:
 
 ```sh
-pi install git:github.com/paoloanzn/pi-black@v1.6.0-cc2.1.332.1
+pi install git:github.com/caioniehues/pi-black@v1.6.0-cc2.1.332.3
 ```
 
 Pinned packages do not move automatically. Install a newer tagged ref explicitly when you are ready to upgrade.
@@ -81,7 +83,7 @@ Public CI uses fake transports only. It never makes provider requests and requir
 The Pi package is the recommended installation. macOS and Linux users who prefer the standalone patched build can install the latest native release as `pi-black`:
 
 ```sh
-curl -fsSL https://github.com/paoloanzn/pi-black/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/caioniehues/pi-black/releases/latest/download/install.sh | sh
 ```
 
 The installed launcher checks the latest release checksum at interactive startup. If the installed build differs, it offers to update before starting Pi Black. Downloads are checksum-verified; network-check failures are silent, while a rejected or failed update continues with the installed build. Set `PI_BLACK_NO_UPDATE_CHECK=1` to disable this check; Pi's `PI_OFFLINE=1` also disables it.
@@ -89,7 +91,7 @@ The installed launcher checks the latest release checksum at interactive startup
 Install a specific standalone release with `PI_BLACK_RELEASE`:
 
 ```sh
-curl -fsSL https://github.com/paoloanzn/pi-black/releases/latest/download/install.sh | PI_BLACK_RELEASE=v1.6.0-cc2.1.332.1 sh
+curl -fsSL https://github.com/caioniehues/pi-black/releases/latest/download/install.sh | PI_BLACK_RELEASE=v1.6.0-cc2.1.332.3 sh
 ```
 
 The repository pins an immutable commit from [`paoloanzn/pi`](https://github.com/paoloanzn/pi), applies the patch under `patches/`, and delegates standalone compilation to Pi's release builder.
