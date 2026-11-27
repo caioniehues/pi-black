@@ -43,5 +43,9 @@ npx biome check \
     packages/ai/test/anthropic-claude-code.test.ts \
     packages/ai/test/anthropic-auth-token.test.ts \
     packages/coding-agent/src/modes/interactive/interactive-mode.ts
+npx biome lint \
+    "$repo_root/extensions" \
+    "$repo_root/src" \
+    "$repo_root/test"
 
 echo "Plugin and patch verification passed"

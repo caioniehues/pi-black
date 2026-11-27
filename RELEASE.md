@@ -2,7 +2,7 @@
 
 Use your Claude Max (or Pro) subscription with Pi.
 
-This release rebases the standalone build on Pi 1.6.0, refreshing its bundled model catalog, and updates the Claude Code protocol to 2.1.332 in both the Pi package and standalone binaries. OAuth requests no longer use Pi's message threads, which dropped the billing block from continued requests. The package now supports Pi 1.6.0 or newer.
+This release rebases the standalone build on Pi 1.6.0, refreshing its bundled model catalog, and updates the Claude Code protocol to 2.1.332 in both the Pi package and standalone binaries. OAuth requests no longer use Pi's message threads, use the interactive `cli` entrypoint (avoiding the ~1.8×–2.9× `sdk-cli` 5-hour window multiplier in `anthropics/claude-code#97074`), and compute `cch` with the native byte-level hash view and in-place patching. The package also supports live `~/.claude.json` identity re-discovery and optional version/entrypoint overrides.
 
 This unofficial release is installable as a Pi package from its Git tag. It also applies the repository's retained patch series to the immutable Pi commit recorded in `config/pi.env` and builds Pi's six supported standalone targets.
 
