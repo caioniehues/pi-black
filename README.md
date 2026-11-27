@@ -49,7 +49,7 @@ No identity environment variables are required. When Claude Code state exists, P
 Optional environment overrides for protocol maintenance:
 
 - `PI_BLACK_CLAUDE_CODE_VERSION`: overrides the advertised Claude Code semver (default `2.1.332`; invalid values are ignored).
-- `PI_BLACK_CLAUDE_CODE_ENTRYPOINT`: overrides the `cc_entrypoint` identifier (default `sdk-cli`; invalid values are ignored).
+- `PI_BLACK_CLAUDE_CODE_ENTRYPOINT`: overrides the `cc_entrypoint` identifier (default `cli` to avoid the ~1.8×–2.9× `sdk-cli` 5-hour window penalty reported in `anthropics/claude-code#97074`; parent `CLAUDE_CODE_ENTRYPOINT` env vars are intentionally not inherited, and invalid values are ignored).
 
 Current subscription routing also works when that optional metadata is unavailable, as demonstrated by the standalone Pi Black binary with no identity variables in its environment.
 

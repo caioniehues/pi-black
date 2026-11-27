@@ -10,7 +10,12 @@ import type {
 } from "@earendil-works/pi-ai";
 
 export const CLAUDE_CODE_VERSION = "2.1.332";
-export const CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
+// Use interactive "cli" entrypoint rather than "sdk-cli": headless sdk-*
+// entrypoints incur a ~1.8x-2.9x 5-hour subscription window multiplier
+// (anthropics/claude-code#97074). Intentionally does not inherit
+// process.env.CLAUDE_CODE_ENTRYPOINT so launching Pi from inside an SDK
+// session never silently re-enables sdk-cli.
+export const CLAUDE_CODE_ENTRYPOINT = "cli";
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 const ENTRYPOINT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/u;
