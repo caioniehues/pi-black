@@ -92,6 +92,7 @@ All features work out of the box with zero configuration (only built-in prefix-c
 | --- | --- | --- |
 | `PI_BLACK_CLAUDE_CODE_VERSION` | `2.1.336` | Override advertised Claude Code semver (invalid values ignored). |
 | `PI_BLACK_CLAUDE_CODE_ENTRYPOINT` | `cli` | Override `cc_entrypoint` (`CLAUDE_CODE_ENTRYPOINT` is intentionally not inherited). |
+| `PI_BLACK_CONTEXT_WINDOW_CAP` | `400000` | Caps 1M Anthropic models to 400k effective context (scaling Pi auto-compaction, context meter, and background pre-compaction proportionally; `0` = native 1M; `/reload` to apply). |
 | `PI_BLACK_CACHE_TTL` | `auto` | Cache TTL mode: `auto`, `5m`, or `1h`. |
 | `PI_BLACK_AUTO_TTL_THRESHOLD` | `25000` | Prompt token threshold where `auto` promotes `messages` from `5m` to `1h`. |
 | `PI_BLACK_CONTEXT_MANAGEMENT` | `cc` | `cc` (`clear_thinking_20251015` `keep: "all"`), `aggressive` (adds `clear_tool_uses_20250919` at 100k tokens & keeps 2 thinking turns), or `0`/`off`. |

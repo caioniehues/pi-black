@@ -150,24 +150,35 @@ describe("prefix-cache breakpoint guard, drift detector, and telemetry", () => {
 		expect(text).toContain("7d=18%");
 		expect(text).not.toContain("secret-never-logged");
 
-		// Verify /pi-black command registers and notifies cleanly.
-		const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
-		const pi = {
-			registerProvider: vi.fn<(provider: Provider) => void>(),
-			on: vi.fn(),
-			registerCommand: vi.fn((name: string, cmd: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
-				commands.set(name, cmd);
-			}),
-		} as unknown as ExtensionAPI;
-		piBlack(pi);
-		expect(commands.has("pi-black")).toBe(true);
-		const notify = vi.fn();
-		await commands.get("pi-black")?.handler("", {
-			cwd: "/tmp",
-			ui: { notify },
-		} as unknown as ExtensionContext);
-		expect(notify).toHaveBeenCalledOnce();
-		expect(String(notify.mock.calls[0][0])).toContain("Pi Black:");
+		// Verify /pi-black command registers and notifies cleanly (isolated from user's ~/.pi/agent/pi-black.json).
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevThinking = process.env.PI_BLACK_THINKING_DISPLAY;
+		process.env.PI_CODING_AGENT_DIR = "/tmp/pi-black-test-nonexistent";
+		delete process.env.PI_BLACK_THINKING_DISPLAY;
+		try {
+			const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+			const pi = {
+				registerProvider: vi.fn<(provider: Provider) => void>(),
+				on: vi.fn(),
+				registerCommand: vi.fn((name: string, cmd: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+					commands.set(name, cmd);
+				}),
+			} as unknown as ExtensionAPI;
+			piBlack(pi);
+			expect(commands.has("pi-black")).toBe(true);
+			const notify = vi.fn();
+			await commands.get("pi-black")?.handler("", {
+				cwd: "/tmp",
+				ui: { notify },
+			} as unknown as ExtensionContext);
+			expect(notify).toHaveBeenCalledOnce();
+			expect(String(notify.mock.calls[0][0])).toContain("Pi Black:");
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevThinking === undefined) delete process.env.PI_BLACK_THINKING_DISPLAY;
+			else process.env.PI_BLACK_THINKING_DISPLAY = prevThinking;
+		}
 	});
 
 	it("supports default cc and aggressive context_management parity and 2.1.336 tool name mapping", async () => {

@@ -181,18 +181,27 @@ export function loadPrefixCacheConfig(
 	const envWarmup = parseEnvToggle(env.PI_BLACK_PREFIX_CACHE_WARMUP);
 	const envBackground = parseEnvToggle(env.PI_BLACK_PREFIX_CACHE_BACKGROUND);
 	const envPersist = parseEnvToggle(env.PI_BLACK_PREFIX_CACHE_PERSIST);
+	const parsedBgAt = Number(env.PI_BLACK_PREFIX_CACHE_BACKGROUND_AT?.trim());
+	const envBackgroundAt =
+		Number.isFinite(parsedBgAt) && parsedBgAt >= 0.3 && parsedBgAt <= 0.95
+			? parsedBgAt
+			: undefined;
 	return mergePrefixCacheConfig(
 		readConfigLayer(join(agentDir, CONFIG_FILE)),
 		readConfigLayer(join(cwd, ".pi", CONFIG_FILE)),
 		envEnabled !== undefined ||
 			envWarmup !== undefined ||
 			envBackground !== undefined ||
-			envPersist !== undefined
+			envPersist !== undefined ||
+			envBackgroundAt !== undefined
 			? {
 					...(envEnabled !== undefined ? { enabled: envEnabled } : {}),
 					...(envWarmup !== undefined ? { warmup: envWarmup } : {}),
 					...(envBackground !== undefined ? { background: envBackground } : {}),
 					...(envPersist !== undefined ? { persist: envPersist } : {}),
+					...(envBackgroundAt !== undefined
+						? { backgroundAt: envBackgroundAt }
+						: {}),
 				}
 			: undefined,
 	);

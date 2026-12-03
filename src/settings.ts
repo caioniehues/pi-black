@@ -23,6 +23,14 @@ export interface SettingSpec {
 
 export const SETTINGS_SPECS: readonly SettingSpec[] = [
 	{
+		key: "contextWindowCap",
+		envVar: "PI_BLACK_CONTEXT_WINDOW_CAP",
+		type: "number",
+		defaultValue: 400_000,
+		min: 0,
+		description: "Cap 1M Anthropic context window to this many tokens (0 = native 1M; /reload to apply)",
+	},
+	{
 		key: "cacheTtl",
 		envVar: "PI_BLACK_CACHE_TTL",
 		type: "enum",
@@ -176,6 +184,22 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		type: "boolean",
 		defaultValue: false,
 		description: "Enable built-in Anthropic prefix-cache compaction (off if using standalone)",
+	},
+	{
+		key: "prefixCacheBackground",
+		envVar: "PI_BLACK_PREFIX_CACHE_BACKGROUND",
+		type: "boolean",
+		defaultValue: false,
+		description: "Pre-summarize in background before compaction (requires prefixCacheCompaction)",
+	},
+	{
+		key: "prefixCacheBackgroundAt",
+		envVar: "PI_BLACK_PREFIX_CACHE_BACKGROUND_AT",
+		type: "number",
+		defaultValue: 0.7,
+		min: 0.3,
+		max: 0.95,
+		description: "Context fraction (0.3-0.95) to start background pre-compaction",
 	},
 ] as const;
 

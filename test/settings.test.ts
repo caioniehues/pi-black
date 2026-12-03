@@ -1,9 +1,19 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import piBlack from "../extensions/pi-black.ts";
+import {
+	DEFAULT_CONTEXT_WINDOW_CAP,
+	resolveContextWindowCap,
+	wrapAnthropicProvider,
+} from "../src/anthropic-provider.ts";
+import {
+	backgroundStartTokens,
+	loadPrefixCacheConfig,
+} from "../src/prefix-cache.ts";
 import {
 	applySavedSettingsToEnv,
 	findSettingSpec,
@@ -202,6 +212,45 @@ describe("pi-black persistent settings and /pi-black settings command", () => {
 			if (prevThinking === undefined) delete process.env.PI_BLACK_THINKING_DISPLAY;
 			else process.env.PI_BLACK_THINKING_DISPLAY = prevThinking;
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("caps 1M Anthropic models to 400k by default and scales compaction thresholds proportionally", () => {
+		const prevCap = process.env.PI_BLACK_CONTEXT_WINDOW_CAP;
+		delete process.env.PI_BLACK_CONTEXT_WINDOW_CAP;
+		try {
+			expect(resolveContextWindowCap({})).toBe(DEFAULT_CONTEXT_WINDOW_CAP);
+			expect(resolveContextWindowCap({ PI_BLACK_CONTEXT_WINDOW_CAP: "0" })).toBe(0);
+			expect(
+				resolveContextWindowCap({ PI_BLACK_CONTEXT_WINDOW_CAP: "300000" }),
+			).toBe(300_000);
+
+			const anthropic = builtinProviders().find((p) => p.id === "anthropic");
+			expect(anthropic).toBeDefined();
+			if (!anthropic) return;
+			const wrapped = wrapAnthropicProvider(anthropic);
+			const models = wrapped.getModels();
+			const opus55 = models.find((m) => m.id === "claude-opus-5-5");
+			const haiku45 = models.find((m) => m.id === "claude-haiku-4-5");
+			// 1M model capped to 400k; 200k model stays at 200k.
+			expect(opus55?.contextWindow).toBe(400_000);
+			expect(haiku45?.contextWindow).toBe(200_000);
+
+			// Background compaction scales automatically to 400k * 0.7 = 280k.
+			const pc = loadPrefixCacheConfig(process.cwd(), {
+				PI_BLACK_PREFIX_CACHE_BACKGROUND_AT: "0.7",
+			});
+			expect(backgroundStartTokens(opus55?.contextWindow ?? 0, pc)).toBe(280_000);
+
+			// Disabling cap restores native 1M.
+			process.env.PI_BLACK_CONTEXT_WINDOW_CAP = "0";
+			const uncapped = wrapped
+				.getModels()
+				.find((m) => m.id === "claude-opus-5-5");
+			expect(uncapped?.contextWindow).toBe(1_000_000);
+		} finally {
+			if (prevCap === undefined) delete process.env.PI_BLACK_CONTEXT_WINDOW_CAP;
+			else process.env.PI_BLACK_CONTEXT_WINDOW_CAP = prevCap;
 		}
 	});
 });
