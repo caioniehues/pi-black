@@ -15,8 +15,10 @@
     ]
   },
   "scripts": {
+    "bench:cache": "node scripts/bench-cache.mjs",
     "check": "tsc --noEmit && vitest --run",
-    "test": "vitest --run"
+    "test": "vitest --run",
+    "probe:cc": "node scripts/probe-claude-code.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
