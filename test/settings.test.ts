@@ -1,0 +1,207 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it, vi } from "vitest";
+import piBlack from "../extensions/pi-black.ts";
+import {
+	applySavedSettingsToEnv,
+	findSettingSpec,
+	formatSettingsSummary,
+	readSavedSettings,
+	resetSavedSettings,
+	runInteractiveSettingsMenu,
+	updateSavedSetting,
+} from "../src/settings.ts";
+
+describe("pi-black persistent settings and /pi-black settings command", () => {
+	it("persists settings cleanly without clobbering existing pi-black.json keys and respects explicit env overrides", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-black-settings-"));
+		const configPath = join(dir, "pi-black.json");
+		try {
+			// Existing prefixCacheCompaction config must stay untouched.
+			writeFileSync(
+				configPath,
+				JSON.stringify({ prefixCacheCompaction: { enabled: true, backgroundAt: 0.65 } }),
+			);
+
+			const env: NodeJS.ProcessEnv = {};
+			const res1 = updateSavedSetting(
+				"thinkingDisplay",
+				"summarized",
+				configPath,
+				env,
+			);
+			expect(res1.ok).toBe(true);
+			expect(env.PI_BLACK_THINKING_DISPLAY).toBe("summarized");
+
+			const res2 = updateSavedSetting("microcompact", "off", configPath, env);
+			expect(res2.ok).toBe(true);
+			expect(env.PI_BLACK_MICROCOMPACT).toBe("0");
+
+			const res3 = updateSavedSetting(
+				"effortGovernorThreshold",
+				"0.75",
+				configPath,
+				env,
+			);
+			expect(res3.ok).toBe(true);
+			expect(env.PI_BLACK_EFFORT_GOVERNOR_THRESHOLD).toBe("0.75");
+
+			// Validation rejects bad values.
+			expect(
+				updateSavedSetting("thinkingDisplay", "invalid", configPath, env).ok,
+			).toBe(false);
+			expect(
+				updateSavedSetting("effortGovernorThreshold", "2.5", configPath, env).ok,
+			).toBe(false);
+			expect(updateSavedSetting("noSuchKey", "1", configPath, env).ok).toBe(
+				false,
+			);
+
+			const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<
+				string,
+				unknown
+			>;
+			expect(raw.prefixCacheCompaction).toEqual({
+				enabled: true,
+				backgroundAt: 0.65,
+			});
+			expect(readSavedSettings(configPath)).toEqual({
+				thinkingDisplay: "summarized",
+				microcompact: false,
+				effortGovernorThreshold: 0.75,
+			});
+
+			// Applying to a fresh env with an explicit shell override keeps shell override intact.
+			const freshEnv: NodeJS.ProcessEnv = {
+				PI_BLACK_THINKING_DISPLAY: "preserve",
+			};
+			const applied = applySavedSettingsToEnv(configPath, freshEnv);
+			expect(applied).toBe(2);
+			expect(freshEnv.PI_BLACK_THINKING_DISPLAY).toBe("preserve");
+			expect(freshEnv.PI_BLACK_MICROCOMPACT).toBe("0");
+			expect(freshEnv.PI_BLACK_EFFORT_GOVERNOR_THRESHOLD).toBe("0.75");
+
+			const summary = formatSettingsSummary(configPath, freshEnv);
+			expect(summary).toContain("thinkingDisplay: preserve [env]");
+			expect(summary).toContain("microcompact: off [saved]");
+
+			// Reset single key, then reset all.
+			expect(resetSavedSettings("microcompact", configPath, freshEnv).ok).toBe(
+				true,
+			);
+			expect(freshEnv.PI_BLACK_MICROCOMPACT).toBeUndefined();
+			expect(readSavedSettings(configPath).microcompact).toBeUndefined();
+
+			expect(resetSavedSettings(undefined, configPath, freshEnv).ok).toBe(true);
+			expect(readSavedSettings(configPath)).toEqual({});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("drives interactive select/input menu to toggle boolean, pick enum, and enter number", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-black-menu-"));
+		const configPath = join(dir, "pi-black.json");
+		const env: NodeJS.ProcessEnv = {};
+		try {
+			const selectCalls: string[][] = [];
+			let step = 0;
+			const notify = vi.fn();
+			const ui = {
+				select: vi.fn(async (_title: string, options: string[]) => {
+					selectCalls.push(options);
+					step++;
+					if (step === 1) {
+						// Toggle boolean `microcompact`
+						return options.find((o) => o.startsWith("microcompact:"));
+					}
+					if (step === 2) {
+						// Pick enum `thinkingDisplay`
+						return options.find((o) => o.startsWith("thinkingDisplay:"));
+					}
+					if (step === 3) {
+						// Choose `summarized` in sub-picker
+						return options.find((o) => o === "summarized");
+					}
+					if (step === 4) {
+						// Pick number `autoTtlThreshold`
+						return options.find((o) => o.startsWith("autoTtlThreshold:"));
+					}
+					return "[Done]";
+				}),
+				input: vi.fn(async () => "40000"),
+				notify,
+			};
+
+			await runInteractiveSettingsMenu(ui, configPath, env);
+			expect(readSavedSettings(configPath)).toEqual({
+				microcompact: false,
+				thinkingDisplay: "summarized",
+				autoTtlThreshold: 40_000,
+			});
+			expect(env.PI_BLACK_MICROCOMPACT).toBe("0");
+			expect(env.PI_BLACK_THINKING_DISPLAY).toBe("summarized");
+			expect(env.PI_BLACK_AUTO_TTL_THRESHOLD).toBe("40000");
+			expect(notify).toHaveBeenCalledWith(
+				expect.stringContaining("Pi Black settings updated"),
+				"info",
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("wires /pi-black settings show/set/reset through extension command handler", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-black-cmd-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const prevThinking = process.env.PI_BLACK_THINKING_DISPLAY;
+		process.env.PI_CODING_AGENT_DIR = dir;
+		delete process.env.PI_BLACK_THINKING_DISPLAY;
+		try {
+			const commands = new Map<
+				string,
+				{ handler: (args: string, ctx: unknown) => Promise<void> }
+			>();
+			const fakePi = {
+				registerProvider: vi.fn(),
+				on: vi.fn(),
+				registerCommand: vi.fn(
+					(
+						name: string,
+						def: { handler: (args: string, ctx: unknown) => Promise<void> },
+					) => {
+						commands.set(name, def);
+					},
+				),
+			} as unknown as ExtensionAPI;
+
+			piBlack(fakePi);
+			const cmd = commands.get("pi-black");
+			expect(cmd).toBeDefined();
+			expect(findSettingSpec("thinkingDisplay")).toBeDefined();
+
+			const notify = vi.fn();
+			const ctx = { cwd: dir, hasUI: false, ui: { notify } };
+
+			await cmd?.handler("settings show", ctx);
+			expect(String(notify.mock.calls[0][0])).toContain("Pi Black Settings");
+
+			await cmd?.handler("settings thinkingDisplay summarized", ctx);
+			expect(process.env.PI_BLACK_THINKING_DISPLAY).toBe("summarized");
+			expect(String(notify.mock.calls[1][0])).toContain(
+				"thinkingDisplay = summarized",
+			);
+
+			await cmd?.handler("settings reset thinkingDisplay", ctx);
+			expect(process.env.PI_BLACK_THINKING_DISPLAY).toBeUndefined();
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			if (prevThinking === undefined) delete process.env.PI_BLACK_THINKING_DISPLAY;
+			else process.env.PI_BLACK_THINKING_DISPLAY = prevThinking;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

@@ -47,6 +47,7 @@ The package replaces only the built-in Anthropic provider implementation and tra
 | Command | Purpose |
 | --- | --- |
 | `/pi-black` | Show active `cc_version`, `entrypoint`, identity mode (never printing values), cache-hit %, effective subscription mileage (`X.X×`), miss forensics, savings counters, active features, and rate-limit headroom (`5h` / `7d`). |
+| `/pi-black settings` | Open an interactive TUI menu to configure any Pi Black setting and save it to `~/.pi/agent/pi-black.json` immediately (no restart). Also supports `/pi-black settings show`, `/pi-black settings <key> <value>`, and `/pi-black settings reset [key]`. |
 | `/pi-black audit` | Live per-section estimated token breakdown (`tools`, `system`, `tool_results`, `thinking`, `messages`), top 5 heaviest tool schemas, active cache breakpoints, and last major cache-miss cause. |
 | `/pi-black stats` | Cross-session **Last 7d** and **All-time** cache-hit %, quota mileage multiplier, total tokens saved, and miss forensics from `~/.pi/agent/cache/pi-black/stats.json`. |
 | `/pi-black ttl [auto\|5m\|1h]` | Set or cycle Anthropic prompt-cache TTL (`auto` → `1h` → `5m` → `auto`), persisted on the session branch. |
@@ -127,6 +128,7 @@ All features work out of the box with zero configuration (only built-in prefix-c
 | `src/prefix-cache.ts` | Opt-in Anthropic prefix-cache compaction, background pre-summarization, warm-up & disk capture |
 | `src/telemetry.ts` | 4-breakpoint guard, prefix-drift detector, rate-limit header parser, token audit, miss forensics, Haiku cliff guard, warmth state |
 | `src/stats-ledger.ts` | Atomic cross-session daily quota-mileage ledger (`/pi-black stats`) |
+| `src/settings.ts` | Persistent `~/.pi/agent/pi-black.json` settings & interactive `/pi-black settings` TUI menu |
 
 ## Verification, wire probe & benchmark
 

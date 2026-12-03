@@ -31,6 +31,14 @@ import {
 } from "../src/prefix-cache.ts";
 import { PrefixStabilizer } from "../src/prefix-stabilizer.ts";
 import {
+	applySavedSettingsToEnv,
+	formatSettingsSummary,
+	formatSettingValue,
+	resetSavedSettings,
+	runInteractiveSettingsMenu,
+	updateSavedSetting,
+} from "../src/settings.ts";
+import {
 	defaultStatsPath,
 	formatStatsLedger,
 	readStatsLedger,
@@ -83,6 +91,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 	const identityResolver = createIdentityResolver();
 	const telemetry = new PiBlackTelemetry();
 	const stabilizer = new PrefixStabilizer();
+	applySavedSettingsToEnv();
 	pi.registerProvider(
 		wrapAnthropicProvider(anthropic, identityResolver, telemetry, stabilizer),
 	);
@@ -244,10 +253,71 @@ export default function piBlack(pi: ExtensionAPI): void {
 	if (typeof pi.registerCommand === "function") {
 		pi.registerCommand("pi-black", {
 			description:
-				"Pi Black status & controls: /pi-black [audit | stats | ttl [auto|5m|1h] | microcompact]",
+				"Pi Black status & controls: /pi-black [settings | audit | stats | ttl [auto|5m|1h] | microcompact]",
 			handler: async (args, ctx) => {
 				const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
 				const sub = parts[0]?.toLowerCase();
+
+				if (sub === "settings" || sub === "config") {
+					const action = parts[1]?.toLowerCase();
+					if (!action) {
+						await runInteractiveSettingsMenu(ctx.ui);
+						applyCacheTtlStatus(ctx);
+						if (
+							ctx?.hasUI &&
+							typeof ctx.ui?.setStatus === "function" &&
+							!isFlagEnabled(process.env.PI_BLACK_FOOTER_STATUS, true)
+						) {
+							ctx.ui.setStatus(TELEMETRY_STATUS_KEY, undefined);
+						}
+						return;
+					}
+					if (action === "show" || action === "list") {
+						ctx.ui.notify(formatSettingsSummary(), "info");
+						return;
+					}
+					if (action === "reset") {
+						const res = resetSavedSettings(parts[2]);
+						if (!res.ok) {
+							ctx.ui.notify(res.error, "error");
+							return;
+						}
+						applyCacheTtlStatus(ctx);
+						ctx.ui.notify(
+							parts[2]
+								? `Pi Black: reset ${res.resetKeys[0]} to default.`
+								: "Pi Black: reset all settings to defaults.",
+							"info",
+						);
+						return;
+					}
+					if (parts.length < 3) {
+						ctx.ui.notify(
+							"Usage: /pi-black settings [show | reset [key] | <key> <value>]",
+							"error",
+						);
+						return;
+					}
+					const res = updateSavedSetting(parts[1], parts.slice(2).join(" "));
+					if (!res.ok) {
+						ctx.ui.notify(res.error, "error");
+						return;
+					}
+					applyCacheTtlStatus(ctx);
+					if (
+						res.spec.key === "footerStatus" &&
+						res.value === false &&
+						ctx?.hasUI &&
+						typeof ctx.ui?.setStatus === "function"
+					) {
+						ctx.ui.setStatus(TELEMETRY_STATUS_KEY, undefined);
+					}
+					ctx.ui.notify(
+						`Pi Black: set ${res.spec.key} = ${formatSettingValue(res.value)} (saved).`,
+						"info",
+					);
+					return;
+				}
 
 				if (sub === "audit") {
 					ctx.ui.notify(telemetry.formatAudit(), "info");
