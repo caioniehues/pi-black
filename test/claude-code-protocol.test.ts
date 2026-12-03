@@ -50,14 +50,26 @@ describe("Claude Code protocol", () => {
 		expect(
 			await claudeCodeVersionFingerprint(
 				promptMessages("Reply with exactly: PROBE_OK"),
+				"2.1.332",
 			),
 		).toBe("bc5");
+		expect(
+			await claudeCodeVersionFingerprint(
+				promptMessages("Reply with exactly: PROBE_OK"),
+				"2.1.335",
+			),
+		).toBe("70b");
+		expect(
+			await claudeCodeVersionFingerprint(
+				promptMessages("Reply with exactly: PROBE_OK"),
+			),
+		).toBe("b06");
 		expect(
 			await buildClaudeCodeBillingHeader(
 				promptMessages("Reply with exactly: PROBE_OK"),
 			),
 		).toBe(
-			`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.bc5; cc_entrypoint=cli; cch=00000;`,
+			`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
 		);
 	});
 
@@ -105,7 +117,7 @@ describe("Claude Code protocol", () => {
 		const system = payload.system as Array<Record<string, unknown>>;
 		expect(system[0]).toEqual({
 			type: "text",
-			text: `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.bc5; cc_entrypoint=cli; cch=00000;`,
+			text: `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
 		});
 		expect(system[1]).toEqual({
 			type: "text",
@@ -336,6 +348,44 @@ describe("Claude Code protocol", () => {
 			"user-agent": "claude-cli/2.2.0 (external, pi-black)",
 			"x-app": "cli",
 			"x-claude-code-session-id": "sess",
+		});
+	});
+
+	it("preserves string system prompts, metadata fields, and derives cc_version from payload messages", async () => {
+		const payload = await transformClaudeCodePayload(
+			{
+				model: "claude-opus-5-5",
+				system: "Plain string system prompt",
+				messages: [
+					{ role: "user", content: "   " },
+					{
+						role: "user",
+						content: [{ type: "text", text: "Reply with exactly: PROBE_OK" }],
+					},
+				],
+				max_tokens: 128,
+				stream: true,
+				metadata: { custom_tag: "keep-me" },
+			},
+			context("Different fallback prompt"),
+			"11111111-2222-4333-8444-555555555555",
+			{ deviceId, accountUuid },
+		);
+		const system = payload.system as Array<{ type: string; text: string }>;
+		expect(system[0].text).toBe(
+			`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
+		);
+		expect(system[2]).toEqual({
+			type: "text",
+			text: "Plain string system prompt",
+		});
+		expect(payload.metadata).toEqual({
+			custom_tag: "keep-me",
+			user_id: JSON.stringify({
+				device_id: deviceId,
+				account_uuid: accountUuid,
+				session_id: "11111111-2222-4333-8444-555555555555",
+			}),
 		});
 	});
 });

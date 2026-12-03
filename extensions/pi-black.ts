@@ -1,11 +1,72 @@
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
 import { wrapAnthropicProvider } from "../src/anthropic-provider.ts";
-import { createIdentityResolver } from "../src/claude-code-protocol.ts";
+import {
+	applyCacheTtlStatus,
+	CACHE_TTL_ENTRY_TYPE,
+	type CacheTtl,
+	currentCacheTtl,
+	nextCacheTtlCycle,
+	registerCacheTtl,
+	setCacheTtl,
+} from "../src/cache-ttl.ts";
+import {
+	createIdentityResolver,
+	resolveClaudeCodeEntrypoint,
+	resolveClaudeCodeVersion,
+	resolveContextManagementMode,
+} from "../src/claude-code-protocol.ts";
 import {
 	isSupportedPiVersion,
 	MINIMUM_SUPPORTED_PI_VERSION,
 } from "../src/compatibility.ts";
+import {
+	registerMicrocompact,
+	resolveMicrocompactEnabled,
+	resolveToolHygieneEnabled,
+} from "../src/microcompact.ts";
+import {
+	loadPrefixCacheConfig,
+	registerAnthropicPrefixCacheCompaction,
+} from "../src/prefix-cache.ts";
+import { PrefixStabilizer } from "../src/prefix-stabilizer.ts";
+import {
+	defaultStatsPath,
+	formatStatsLedger,
+	readStatsLedger,
+	recordStatsLedgerDelta,
+	resolvePersistStatsEnabled,
+} from "../src/stats-ledger.ts";
+import {
+	PiBlackTelemetry,
+	readWarmthState,
+	WARMTH_ENTRY_TYPE,
+} from "../src/telemetry.ts";
+import {
+	registerThinkingBinding,
+	resolveThinkingBindingEnabled,
+} from "../src/thinking-binding.ts";
+
+const TELEMETRY_STATUS_KEY = "pi-black-telemetry";
+const CACHE_WARM_SUPPRESS_REMAINING_MS = 10 * 60 * 1000;
+const CACHE_WARM_QUOTA_STOP_THRESHOLD = 0.85;
+
+function isFlagEnabled(
+	value: string | undefined,
+	defaultValue = true,
+): boolean {
+	if (value === undefined) return defaultValue;
+	const normalized = value.trim().toLowerCase();
+	if (
+		normalized === "0" ||
+		normalized === "false" ||
+		normalized === "no" ||
+		normalized === "off"
+	) {
+		return false;
+	}
+	return true;
+}
 
 export default function piBlack(pi: ExtensionAPI): void {
 	if (!isSupportedPiVersion(VERSION)) {
@@ -18,7 +79,254 @@ export default function piBlack(pi: ExtensionAPI): void {
 	);
 	if (!anthropic)
 		throw new Error("Pi Black could not load Pi's built-in Anthropic provider");
+
+	const identityResolver = createIdentityResolver();
+	const telemetry = new PiBlackTelemetry();
+	const stabilizer = new PrefixStabilizer();
 	pi.registerProvider(
-		wrapAnthropicProvider(anthropic, createIdentityResolver()),
+		wrapAnthropicProvider(anthropic, identityResolver, telemetry, stabilizer),
 	);
+
+	let microcompactController: ReturnType<typeof registerMicrocompact> | undefined;
+
+	if (typeof pi.on === "function") {
+		registerAnthropicPrefixCacheCompaction(pi);
+		registerThinkingBinding(pi, telemetry);
+		registerCacheTtl(pi);
+		microcompactController = registerMicrocompact(pi, telemetry);
+
+		// Coordinate with Pi's built-in CacheWarmer:
+		// 1) Stop redundant 5m pings when our hybrid auto/1h TTL already keeps the
+		//    conversation warm for >10 more minutes.
+		// 2) Stop speculative idle warming when 5h quota utilization is >= 85%.
+		pi.on("cache_warming_decision", (event) => {
+			if (event.action !== "warm") return;
+			const snap = telemetry.snapshot();
+			if (
+				snap.rateLimits?.fiveHourUtilization !== undefined &&
+				snap.rateLimits.fiveHourUtilization >= CACHE_WARM_QUOTA_STOP_THRESHOLD
+			) {
+				telemetry.recordCacheWarmSuppressed();
+				return { action: "stop" as const };
+			}
+			if (snap.lastResponseAt !== undefined) {
+				const remaining = snap.lastCacheTtlMs - (Date.now() - snap.lastResponseAt);
+				if (remaining > CACHE_WARM_SUPPRESS_REMAINING_MS) {
+					telemetry.recordCacheWarmSuppressed();
+					return { action: "stop" as const };
+				}
+			}
+			return undefined;
+		});
+
+		pi.on("mcp_servers_change", () => {
+			telemetry.recordMcpToolsChanged();
+		});
+
+		pi.on("session_start", (_event, ctx) => {
+			const sessionId = ctx.sessionManager.getSessionId();
+			telemetry.setSessionHeadless(sessionId, !ctx.hasUI);
+			const branch =
+				typeof ctx.sessionManager.getBranch === "function"
+					? ctx.sessionManager.getBranch()
+					: [];
+			telemetry.restoreWarmth(sessionId, readWarmthState(branch));
+		});
+
+		pi.on("session_compact", (_event, ctx) => {
+			telemetry.recordCompaction();
+			stabilizer.reset(ctx.sessionManager.getSessionId());
+		});
+
+		pi.on("session_tree", (_event, ctx) => {
+			stabilizer.reset(ctx.sessionManager.getSessionId());
+		});
+
+		pi.on("turn_end", (event, ctx) => {
+			const message = (
+				event as {
+					message?: {
+						model?: string;
+						usage?: {
+							input?: number;
+							cacheRead?: number;
+							cacheWrite?: number;
+							cacheWrite1h?: number;
+						};
+					};
+				}
+			).message;
+			const sessionId = ctx?.sessionManager?.getSessionId?.();
+			const miss = message?.usage
+				? telemetry.recordUsage(message.usage, Date.now(), sessionId)
+				: undefined;
+
+			// Persist warmth stamp into the session branch so /reload and quick
+			// `pi -c` resumes know whether Anthropic's cache is still warm.
+			if (sessionId && typeof pi.appendEntry === "function") {
+				const warmth = telemetry.buildWarmthState(sessionId);
+				if (warmth) pi.appendEntry(WARMTH_ENTRY_TYPE, warmth);
+			}
+
+			// Persist anonymous aggregate counters to cross-session stats ledger.
+			if (message?.usage && resolvePersistStatsEnabled()) {
+				const cacheWrite = message.usage.cacheWrite ?? 0;
+				const cacheWrite1h = Math.min(
+					cacheWrite,
+					Math.max(0, message.usage.cacheWrite1h ?? 0),
+				);
+				recordStatsLedgerDelta(defaultStatsPath(), {
+					requests: 1,
+					inputTokens: message.usage.input ?? 0,
+					cacheReadTokens: message.usage.cacheRead ?? 0,
+					cacheWrite5mTokens: Math.max(0, cacheWrite - cacheWrite1h),
+					cacheWrite1hTokens: cacheWrite1h,
+					tokensSaved: telemetry.consumePendingSavedTokensForLedger(),
+					...(miss ? { missReason: miss.reason } : {}),
+				});
+			}
+
+			if (
+				ctx?.hasUI &&
+				typeof ctx.ui?.setStatus === "function" &&
+				isFlagEnabled(process.env.PI_BLACK_FOOTER_STATUS, true)
+			) {
+				ctx.ui.setStatus(
+					TELEMETRY_STATUS_KEY,
+					telemetry.formatFooterStatus(currentCacheTtl()),
+				);
+			}
+
+			const drift = telemetry.consumePendingDriftAlert();
+			if (
+				drift &&
+				ctx?.hasUI &&
+				typeof ctx.ui?.notify === "function" &&
+				isFlagEnabled(process.env.PI_BLACK_DRIFT_ALERTS, true)
+			) {
+				const extraWrite = message?.usage?.cacheWrite ?? 0;
+				const costNote =
+					extraWrite > 0
+						? ` (+${extraWrite.toLocaleString()} cache write tok)`
+						: "";
+				ctx.ui.notify(
+					`Pi Black prefix drift on turn ${drift.turn}: ${drift.driftedFields.join(", ")}${costNote}`,
+					"warning",
+				);
+			}
+
+			if (
+				sessionId &&
+				ctx?.hasUI &&
+				typeof ctx.ui?.notify === "function"
+			) {
+				const haikuWarning = telemetry.checkHaikuPricingCliff(
+					sessionId,
+					message?.model ?? ctx.model?.id,
+					telemetry.observedCachedTokens(),
+				);
+				if (haikuWarning) {
+					ctx.ui.notify(haikuWarning, "warning");
+				}
+			}
+		});
+
+		pi.on("session_shutdown", (_event, ctx) => {
+			const sessionId = ctx.sessionManager.getSessionId();
+			telemetry.clearSession(sessionId);
+			stabilizer.reset(sessionId);
+			if (ctx?.hasUI && typeof ctx.ui?.setStatus === "function") {
+				ctx.ui.setStatus(TELEMETRY_STATUS_KEY, undefined);
+			}
+		});
+	}
+
+	if (typeof pi.registerCommand === "function") {
+		pi.registerCommand("pi-black", {
+			description:
+				"Pi Black status & controls: /pi-black [audit | stats | ttl [auto|5m|1h] | microcompact]",
+			handler: async (args, ctx) => {
+				const parts = (args ?? "").trim().split(/\s+/).filter(Boolean);
+				const sub = parts[0]?.toLowerCase();
+
+				if (sub === "audit") {
+					ctx.ui.notify(telemetry.formatAudit(), "info");
+					return;
+				}
+
+				if (sub === "stats") {
+					ctx.ui.notify(
+						formatStatsLedger(readStatsLedger(defaultStatsPath())),
+						"info",
+					);
+					return;
+				}
+
+				if (sub === "microcompact") {
+					microcompactController?.requestNextTurn();
+					ctx.ui.notify(
+						"Pi Black: scheduled microcompaction of stale tool results for the next turn.",
+						"info",
+					);
+					return;
+				}
+
+				if (sub === "ttl") {
+					const requested = parts[1]?.toLowerCase();
+					if (
+						requested &&
+						requested !== "auto" &&
+						requested !== "5m" &&
+						requested !== "1h"
+					) {
+						ctx.ui.notify(
+							`Unknown TTL "${parts[1]}". Use /pi-black ttl [auto|5m|1h]`,
+							"error",
+						);
+						return;
+					}
+					const next: CacheTtl =
+						(requested as CacheTtl | undefined) ??
+						nextCacheTtlCycle(currentCacheTtl());
+					setCacheTtl(next);
+					if (typeof pi.appendEntry === "function") {
+						pi.appendEntry(CACHE_TTL_ENTRY_TYPE, { ttl: next });
+					}
+					applyCacheTtlStatus(ctx);
+					const description =
+						next === "auto"
+							? "Anthropic cache TTL: auto (1h on tools+system, messages auto-promote to 1h above 25k tokens)"
+							: next === "1h"
+								? "Anthropic cache TTL: 1 hour (writes cost 2x base input)"
+								: "Anthropic cache TTL: 5 minutes (writes cost 1.25x base input)";
+					ctx.ui.notify(description, "info");
+					return;
+				}
+
+				const identity = await identityResolver();
+				const identityMode =
+					process.env.CLAUDE_CODE_DEVICE_ID &&
+					process.env.CLAUDE_CODE_ACCOUNT_UUID
+						? "env"
+						: identity
+							? "file"
+							: "none";
+				const pc = loadPrefixCacheConfig(ctx.cwd);
+				ctx.ui.notify(
+					telemetry.formatStatus({
+						version: resolveClaudeCodeVersion(),
+						entrypoint: resolveClaudeCodeEntrypoint(),
+						identityMode,
+						prefixCacheEnabled: pc.enabled,
+						contextManagementMode: resolveContextManagementMode(),
+						thinkingBindingEnabled: resolveThinkingBindingEnabled(),
+						microcompactEnabled: resolveMicrocompactEnabled(),
+						toolHygieneEnabled: resolveToolHygieneEnabled(),
+						cacheTtl: currentCacheTtl(),
+					}),
+					"info",
+				);
+			},
+		});
+	}
 }

@@ -8,8 +8,17 @@ import type {
 	ProviderHeaders,
 	StreamOptions,
 } from "@earendil-works/pi-ai";
+import {
+	EXTENDED_CACHE_TTL_BETA,
+	optimizeAnthropicPayload,
+} from "./cache-optimizer.ts";
+import type { PrefixStabilizer } from "./prefix-stabilizer.ts";
+import {
+	enforceCacheControlBudget,
+	type PiBlackTelemetry,
+} from "./telemetry.ts";
 
-export const CLAUDE_CODE_VERSION = "2.1.332";
+export const CLAUDE_CODE_VERSION = "2.1.336";
 // Use interactive "cli" entrypoint rather than "sdk-cli": headless sdk-*
 // entrypoints incur a ~1.8x-2.9x 5-hour subscription window multiplier
 // (anthropics/claude-code#97074). Intentionally does not inherit
@@ -31,6 +40,47 @@ const AGENT_SDK_SYSTEM_PROMPT =
 	"You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 const LEGACY_PI_OAUTH_SYSTEM_PROMPT =
 	"You are Claude Code, Anthropic's official CLI for Claude.";
+// Exact stock Pi / Shuvpi harness identity sentences (Pi <=1.4 and Pi 1.5+).
+const STOCK_HARNESS_IDENTITIES = [
+	"You are an expert coding assistant operating inside pi, a coding agent harness.",
+	"You are an expert coding assistant operating inside shuvpi, a coding agent harness.",
+	"You are a coding assistant running inside pi, a coding agent harness.",
+	"You are a coding assistant running inside shuvpi, a coding agent harness.",
+] as const;
+export const CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27";
+export const THINKING_TOKEN_COUNT_BETA = "thinking-token-count-2026-05-13";
+export const EFFORT_BETA = "effort-2025-11-24";
+export { EXTENDED_CACHE_TTL_BETA };
+export type ContextManagementMode = "cc" | "aggressive" | "off";
+export type ThinkingDisplayMode = "omitted" | "summarized" | "preserve";
+export const CLAUDE_CODE_TOOLS = [
+	"Read",
+	"Write",
+	"Edit",
+	"Bash",
+	"Grep",
+	"Glob",
+	"Agent",
+	"ListAgents",
+	"ScheduleWakeup",
+	"ReportFindings",
+	"AskUserQuestion",
+	"EnterPlanMode",
+	"ExitPlanMode",
+	"KillShell",
+	"NotebookEdit",
+	"Skill",
+	"Task",
+	"TaskOutput",
+	"TodoWrite",
+	"ToolSearch",
+	"WebFetch",
+	"WebSearch",
+	"Workflow",
+] as const;
+const CLAUDE_CODE_TOOL_LOOKUP = new Map(
+	CLAUDE_CODE_TOOLS.map((name) => [name.toLowerCase(), name]),
+);
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
@@ -70,6 +120,68 @@ export function resolveClaudeCodeEntrypoint(
 	return override && ENTRYPOINT_RE.test(override)
 		? override
 		: CLAUDE_CODE_ENTRYPOINT;
+}
+
+export function resolveContextManagementMode(
+	env: NodeJS.ProcessEnv = process.env,
+): ContextManagementMode {
+	const value = env.PI_BLACK_CONTEXT_MANAGEMENT?.trim().toLowerCase();
+	if (
+		value === "0" ||
+		value === "false" ||
+		value === "no" ||
+		value === "off"
+	) {
+		return "off";
+	}
+	if (value === "aggressive") return "aggressive";
+	return "cc";
+}
+
+export function resolveContextManagementEnabled(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return resolveContextManagementMode(env) !== "off";
+}
+
+export function resolveThinkingDisplayMode(
+	env: NodeJS.ProcessEnv = process.env,
+): ThinkingDisplayMode {
+	const value = env.PI_BLACK_THINKING_DISPLAY?.trim().toLowerCase();
+	if (value === "summarized") return "summarized";
+	if (value === "preserve" || value === "off" || value === "0") {
+		return "preserve";
+	}
+	return "omitted";
+}
+
+export function resolveScrubHarnessIdentityEnabled(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	const value = env.PI_BLACK_SCRUB_HARNESS_IDENTITY?.trim().toLowerCase();
+	if (
+		value === "0" ||
+		value === "false" ||
+		value === "no" ||
+		value === "off"
+	) {
+		return false;
+	}
+	return true;
+}
+
+export function scrubStockHarnessIdentity(text: string): string {
+	let result = text;
+	for (const identity of STOCK_HARNESS_IDENTITIES) {
+		if (result.includes(identity)) {
+			result = result.replace(identity, LEGACY_PI_OAUTH_SYSTEM_PROMPT);
+		}
+	}
+	return result;
+}
+
+export function toClaudeCodeToolName(name: string): string {
+	return CLAUDE_CODE_TOOL_LOOKUP.get(name.toLowerCase()) ?? name;
 }
 
 function rotateLeft(value: bigint, bits: bigint): bigint {
@@ -202,14 +314,23 @@ export function xxHash64(bytes: Uint8Array, seed = 0n): bigint {
 	return new XxHash64Hasher(seed).update(bytes).digest();
 }
 
-function firstUserPrompt(messages: Message[]): string {
+function extractPromptText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter(
+			(block): block is { type: string; text: string } =>
+				isObject(block) && block.type === "text" && typeof block.text === "string",
+		)
+		.map((block) => block.text)
+		.join("");
+}
+
+function firstUserPrompt(messages: readonly unknown[]): string {
 	for (const message of messages) {
-		if (message.role !== "user") continue;
-		if (typeof message.content === "string") return message.content;
-		return message.content
-			.filter((block) => block.type === "text")
-			.map((block) => block.text)
-			.join("");
+		if (!isObject(message) || message.role !== "user") continue;
+		const text = extractPromptText(message.content);
+		if (text.trim().length > 0) return text;
 	}
 	return "";
 }
@@ -221,7 +342,7 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 export async function claudeCodeVersionFingerprint(
-	messages: Message[],
+	messages: readonly (Message | JsonObject)[],
 	version = resolveClaudeCodeVersion(),
 ): Promise<string> {
 	const prompt = firstUserPrompt(messages);
@@ -232,7 +353,7 @@ export async function claudeCodeVersionFingerprint(
 }
 
 export async function buildClaudeCodeBillingHeader(
-	messages: Message[],
+	messages: readonly (Message | JsonObject)[],
 	version = resolveClaudeCodeVersion(),
 	entrypoint = resolveClaudeCodeEntrypoint(),
 ): Promise<string> {
@@ -317,15 +438,26 @@ async function resolveIdentity(
 	return typeof source === "function" ? await source() : await source;
 }
 
+export interface TransformPayloadOptions {
+	contextManagement?: boolean | ContextManagementMode;
+	thinkingDisplay?: ThinkingDisplayMode;
+	scrubHarnessIdentity?: boolean;
+}
+
 export async function transformClaudeCodePayload(
 	payload: unknown,
 	context: Context,
 	sessionId: string | undefined,
 	identity: ClaudeCodeIdentity | undefined,
+	options?: TransformPayloadOptions,
 ): Promise<JsonObject> {
 	if (!isObject(payload))
 		throw new Error("Pi Black expected an Anthropic JSON request object");
-	const existingSystem = Array.isArray(payload.system) ? payload.system : [];
+	const existingSystem = Array.isArray(payload.system)
+		? payload.system
+		: typeof payload.system === "string" && payload.system.length > 0
+			? [{ type: "text", text: payload.system }]
+			: [];
 	const firstSystemText = isObject(existingSystem[0])
 		? existingSystem[0].text
 		: undefined;
@@ -340,17 +472,40 @@ export async function transformClaudeCodePayload(
 			: firstSystemText === LEGACY_PI_OAUTH_SYSTEM_PROMPT
 				? existingSystem.slice(1)
 				: existingSystem;
-	const billingHeader = await buildClaudeCodeBillingHeader(context.messages);
+	const shouldScrubIdentity =
+		options?.scrubHarnessIdentity ?? resolveScrubHarnessIdentityEnabled();
+	const sanitizedRemainingSystem = shouldScrubIdentity
+		? remainingSystem.map((block) => {
+				if (
+					isObject(block) &&
+					block.type === "text" &&
+					typeof block.text === "string"
+				) {
+					const scrubbed = scrubStockHarnessIdentity(block.text);
+					return scrubbed === block.text ? block : { ...block, text: scrubbed };
+				}
+				return block;
+			})
+		: remainingSystem;
+	const payloadMessages = Array.isArray(payload.messages)
+		? payload.messages
+		: [];
+	const promptSource =
+		firstUserPrompt(payloadMessages).length > 0
+			? payloadMessages
+			: context.messages;
+	const billingHeader = await buildClaudeCodeBillingHeader(promptSource);
 	const transformed: JsonObject = {
 		...payload,
 		system: [
 			{ type: "text", text: billingHeader },
 			{ type: "text", text: AGENT_SDK_SYSTEM_PROMPT },
-			...remainingSystem,
+			...sanitizedRemainingSystem,
 		],
 	};
 	if (identity && sessionId) {
 		transformed.metadata = {
+			...(isObject(payload.metadata) ? payload.metadata : {}),
 			user_id: JSON.stringify({
 				device_id: identity.deviceId,
 				account_uuid: identity.accountUuid,
@@ -358,6 +513,80 @@ export async function transformClaudeCodePayload(
 			}),
 		};
 	}
+	const ensureBeta = (beta: string) => {
+		const existingBetas = Array.isArray(transformed.betas)
+			? transformed.betas.filter((item): item is string => typeof item === "string")
+			: [];
+		if (!existingBetas.includes(beta)) {
+			transformed.betas = [...existingBetas, beta];
+		}
+	};
+
+	const thinkingDisplayMode =
+		options?.thinkingDisplay ?? resolveThinkingDisplayMode();
+	if (
+		isObject(transformed.thinking) &&
+		transformed.thinking.type === "adaptive" &&
+		thinkingDisplayMode !== "preserve"
+	) {
+		transformed.thinking = {
+			...transformed.thinking,
+			display: thinkingDisplayMode,
+		};
+	}
+
+	const cmOption = options?.contextManagement;
+	const cmMode: ContextManagementMode =
+		cmOption === undefined
+			? resolveContextManagementMode()
+			: cmOption === true
+				? "cc"
+				: cmOption === false
+					? "off"
+					: cmOption;
+	if (
+		cmMode !== "off" &&
+		isObject(transformed.thinking) &&
+		transformed.thinking.type === "adaptive" &&
+		transformed.context_management === undefined
+	) {
+		transformed.context_management =
+			cmMode === "aggressive"
+				? {
+						edits: [
+							{
+								type: "clear_thinking_20251015",
+								keep: { type: "turns", value: 2 },
+							},
+							{
+								type: "clear_tool_uses_20250919",
+								trigger: { type: "input_tokens", value: 100_000 },
+								keep: { type: "tool_uses", value: 4 },
+								clear_at_least: { type: "input_tokens", value: 20_000 },
+							},
+						],
+					}
+				: {
+						edits: [{ type: "clear_thinking_20251015", keep: "all" }],
+					};
+		ensureBeta(CONTEXT_MANAGEMENT_BETA);
+	}
+
+	// Match Claude Code 2.1.336 betas when thinking or effort is active.
+	if (
+		isObject(transformed.thinking) &&
+		transformed.thinking.type !== "disabled"
+	) {
+		ensureBeta(THINKING_TOKEN_COUNT_BETA);
+	}
+	if (
+		isObject(transformed.output_config) &&
+		typeof transformed.output_config.effort === "string"
+	) {
+		ensureBeta(EFFORT_BETA);
+	}
+
+	enforceCacheControlBudget(transformed);
 	return transformed;
 }
 
@@ -378,15 +607,15 @@ interface CchScanResult {
 }
 
 // Byte-level hash view matching the claude-code native engine (validated against
-// claude-code 2.1.220-2.1.295 wire samples; the oracle tests use 2.1.295 values and
-// have not been re-captured for 2.1.332, the version advertised by
-// CLAUDE_CODE_VERSION): every "model" key whose value is a
-// string is emptied at any depth; max_tokens/fallbacks/fallback_credit_token
-// members are dropped from the view with the native comma rules (a trailing run
-// of two or more excluded members keeps the preceding comma). Everything else
-// stays byte-identical, so unusual escapes or number spellings never change the
-// hash. Also locates the raw string span of root `system[0].text` so patching
-// can replace the placeholder in-place without full-body JSON.parse/stringify.
+// claude-code 2.1.220-2.1.295 wire samples; cc_version fingerprinting is verified
+// against 2.1.336 while the cch oracle values remain 2.1.295 captures): every
+// "model" key whose value is a string is emptied at any depth;
+// max_tokens/fallbacks/fallback_credit_token members are dropped from the view
+// with the native comma rules (a trailing run of two or more excluded members
+// keeps the preceding comma). Everything else stays byte-identical, so unusual
+// escapes or number spellings never change the hash. Also locates the raw
+// string span of root `system[0].text` so patching can replace the placeholder
+// in-place without full-body JSON.parse/stringify.
 function scanCchBody(body: string, requireRootObject = false): CchScanResult {
 	const edits: CchEdit[] = [];
 	let billingTextSpan: [number, number] | undefined;
@@ -651,21 +880,144 @@ function decodeRequestBody(
 	return undefined;
 }
 
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+export function resolveStreamIdleTimeoutMs(
+	env: NodeJS.ProcessEnv = process.env,
+): number {
+	const raw = env.PI_BLACK_STREAM_IDLE_TIMEOUT_MS?.trim().toLowerCase();
+	if (!raw) return DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+	if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return 0;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed > 0
+		? Math.floor(parsed)
+		: DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+}
+
+/**
+ * Guards an Anthropic SSE response against silent mid-stream TCP hangs so dead
+ * sockets abort cleanly (default 90s, well before a 5-minute prompt cache
+ * expires) instead of freezing Pi for 5+ minutes.
+ */
+export function wrapSseResponseWithIdleTimeout(
+	response: Response,
+	timeoutMs: number,
+	onStall?: () => void,
+): Response {
+	if (
+		timeoutMs <= 0 ||
+		!response.body ||
+		!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")
+	) {
+		return response;
+	}
+	const reader = response.body.getReader();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const clearTimer = () => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+
+	const guardedBody = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			let timedOut = false;
+			const stallError = new Error(
+				`Pi Black aborted stalled Anthropic SSE stream after ${Math.round(timeoutMs / 1000)}s with no data`,
+			);
+			const chunkPromise = reader.read();
+			const timeoutPromise = new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					timedOut = true;
+					onStall?.();
+					reject(stallError);
+					void reader.cancel("Pi Black SSE idle timeout").catch(() => {});
+				}, timeoutMs);
+				timer.unref?.();
+			});
+
+			try {
+				const result = await Promise.race([chunkPromise, timeoutPromise]);
+				clearTimer();
+				if (timedOut) {
+					controller.error(stallError);
+					return;
+				}
+				if (result.done) {
+					controller.close();
+				} else {
+					controller.enqueue(result.value);
+				}
+			} catch (error) {
+				clearTimer();
+				if (!timedOut) {
+					void reader.cancel(error).catch(() => {});
+				}
+				controller.error(error);
+			}
+		},
+		cancel(reason) {
+			clearTimer();
+			return reader.cancel(reason);
+		},
+	});
+
+	return new Response(guardedBody, {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers,
+	});
+}
+
+export interface ClaudeCodeFetchOptions {
+	onResponse?: (response: Response) => void;
+	onStreamStall?: () => void;
+	streamIdleTimeoutMs?: number;
+}
+
 export function createClaudeCodeFetch(
 	fetchImplementation: FetchFunction,
+	onResponseOrOptions?:
+		| ((response: Response) => void)
+		| ClaudeCodeFetchOptions,
 ): FetchFunction {
+	const opts: ClaudeCodeFetchOptions =
+		typeof onResponseOrOptions === "function"
+			? { onResponse: onResponseOrOptions }
+			: (onResponseOrOptions ?? {});
+	let attempt = 0;
+
 	return async (input, init) => {
+		const currentAttempt = attempt++;
 		const headers = requestHeaders(input, init);
 		if (!headers.has("x-client-request-id"))
 			headers.set("x-client-request-id", crypto.randomUUID());
+		// Pi's retryProviderRequest creates a fresh SDK request on every retry so
+		// x-stainless-retry-count stays stuck at 0; fix it for retry wire parity.
+		if (currentAttempt > 0) {
+			headers.set("x-stainless-retry-count", String(currentAttempt));
+		}
+
+		const timeoutMs =
+			opts.streamIdleTimeoutMs ?? resolveStreamIdleTimeoutMs();
+		const finish = (response: Response) => {
+			opts.onResponse?.(response);
+			return wrapSseResponseWithIdleTimeout(
+				response,
+				timeoutMs,
+				opts.onStreamStall,
+			);
+		};
 
 		const decodedBody = decodeRequestBody(init?.body);
 		if (decodedBody !== undefined) {
-			return fetchImplementation(input, {
+			const response = await fetchImplementation(input, {
 				...init,
 				headers,
 				body: patchClaudeCodeCch(decodedBody),
 			});
+			return finish(response);
 		}
 		if (input instanceof Request) {
 			const body = await input.clone().text();
@@ -673,7 +1025,8 @@ export function createClaudeCodeFetch(
 				headers,
 				body: patchClaudeCodeCch(body),
 			});
-			return fetchImplementation(request);
+			const response = await fetchImplementation(request);
+			return finish(response);
 		}
 		throw new Error(
 			"Pi Black OAuth request body is not available for cch patching",
@@ -709,6 +1062,19 @@ function mergeHeadersCaseInsensitive(
 	return { ...merged, ...overrides };
 }
 
+function getHeaderCaseInsensitive(
+	headers: ProviderHeaders | undefined,
+	name: string,
+): string | undefined {
+	if (!headers) return undefined;
+	const target = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === target && typeof value === "string" && value.trim())
+			return value.trim();
+	}
+	return undefined;
+}
+
 export function isAnthropicOAuthToken(apiKey: string | undefined): boolean {
 	return apiKey?.includes("sk-ant-oat") === true;
 }
@@ -717,24 +1083,60 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 	options: T,
 	context: Context,
 	identity: ClaudeCodeIdentitySource,
+	telemetry?: PiBlackTelemetry,
+	stabilizer?: PrefixStabilizer,
 ): T {
 	const originalOnPayload = options.onPayload;
 	const transport = options.fetch ?? globalThis.fetch;
+	const effectiveSessionId =
+		options.sessionId ??
+		getHeaderCaseInsensitive(options.headers, "x-session-id");
 	return {
 		...options,
 		headers: mergeHeadersCaseInsensitive(
 			options.headers,
-			claudeCodeHeaders(options.sessionId),
+			claudeCodeHeaders(effectiveSessionId),
 		),
-		fetch: createClaudeCodeFetch(transport),
+		fetch: createClaudeCodeFetch(transport, {
+			onResponse: telemetry
+				? (response) => telemetry.recordResponse(response.status, response.headers)
+				: undefined,
+			onStreamStall: telemetry
+				? () => telemetry.recordStreamStallAborted()
+				: undefined,
+		}),
 		onPayload: async (payload, model) => {
 			const prior = await originalOnPayload?.(payload, model);
-			return transformClaudeCodePayload(
+			const transformed = await transformClaudeCodePayload(
 				prior ?? payload,
 				context,
-				options.sessionId,
+				effectiveSessionId,
 				await resolveIdentity(identity),
 			);
+			const stabilized = stabilizer
+				? stabilizer.stabilize(effectiveSessionId, transformed)
+				: { payload: transformed, quarantined: false, deltaLines: 0 };
+			const isWarmPing = stabilized.payload.max_tokens === 1;
+			const optimized = optimizeAnthropicPayload(stabilized.payload, {
+				observedCachedTokens: telemetry?.observedCachedTokens(),
+				fiveHourUtilization:
+					telemetry?.snapshot().rateLimits?.fiveHourUtilization,
+				warmPingPin: isWarmPing
+					? telemetry?.getWarmPingPin(effectiveSessionId)
+					: undefined,
+				ratchetMessageTtl:
+					telemetry?.isMessageTtlRatcheted(effectiveSessionId),
+				headlessThrift: telemetry?.isSessionHeadless(effectiveSessionId),
+			});
+			telemetry?.recordPayload(effectiveSessionId, optimized.payload, {
+				effectiveMessageTtlMs: optimized.effectiveMessageTtlMs,
+				effortDowngraded: optimized.effortDowngraded,
+				breakpointsTrimmed: optimized.breakpointsTrimmed,
+				systemQuarantined: stabilized.quarantined,
+				warmPingSnapshot: optimized.warmPingSnapshot,
+				isWarmPing,
+			});
+			return optimized.payload;
 		},
 	};
 }

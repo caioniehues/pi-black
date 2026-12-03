@@ -1,0 +1,995 @@
+import { createHash } from "node:crypto";
+import type { WarmPingSnapshot } from "./cache-optimizer.ts";
+
+type JsonObject = Record<string, unknown>;
+
+function isObject(value: unknown): value is JsonObject {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export const MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4;
+export const HAIKU_LONG_CONTEXT_WARNING_TOKENS = 85_000;
+export const WARMTH_ENTRY_TYPE = "pi-black:warmth";
+const CACHE_MISS_FORENSICS_MIN_TOKENS = 4_000;
+
+export interface SessionWarmthState {
+	version: 1;
+	lastResponseAt: number;
+	lastCacheTtlMs: number;
+	warmPingSnapshot?: WarmPingSnapshot;
+	messageTtlRatcheted?: boolean;
+}
+
+export function readWarmthState(
+	branch: readonly unknown[],
+): SessionWarmthState | undefined {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (
+			!isObject(entry) ||
+			entry.type !== "custom" ||
+			entry.customType !== WARMTH_ENTRY_TYPE ||
+			!isObject(entry.data)
+		) {
+			continue;
+		}
+		const d = entry.data;
+		if (
+			d.version === 1 &&
+			typeof d.lastResponseAt === "number" &&
+			Number.isFinite(d.lastResponseAt) &&
+			typeof d.lastCacheTtlMs === "number" &&
+			Number.isFinite(d.lastCacheTtlMs) &&
+			d.lastCacheTtlMs > 0
+		) {
+			const snap = isObject(d.warmPingSnapshot)
+				? (d.warmPingSnapshot as unknown as WarmPingSnapshot)
+				: undefined;
+			return {
+				version: 1,
+				lastResponseAt: d.lastResponseAt,
+				lastCacheTtlMs: d.lastCacheTtlMs,
+				...(snap ? { warmPingSnapshot: snap } : {}),
+				...(d.messageTtlRatcheted === true
+					? { messageTtlRatcheted: true }
+					: {}),
+			};
+		}
+	}
+	return undefined;
+}
+
+interface BreakpointSlot {
+	container: JsonObject;
+	priority: number;
+	order: number;
+}
+
+/**
+ * Anthropic rejects requests with more than 4 `cache_control` breakpoints.
+ * When a payload exceeds the limit (for example when another extension adds a
+ * marker on top of Pi's system/tool/message markers), drop the lowest-priority
+ * (oldest message) markers while keeping system, tools, and the newest message
+ * breakpoints intact. Returns the number of dropped markers.
+ */
+export function enforceCacheControlBudget(
+	payload: JsonObject,
+	maxBreakpoints = MAX_ANTHROPIC_CACHE_BREAKPOINTS,
+): number {
+	const slots: BreakpointSlot[] = [];
+	let order = 0;
+
+	const collectBlock = (block: unknown, priority: number) => {
+		if (
+			isObject(block) &&
+			"cache_control" in block &&
+			block.cache_control != null
+		) {
+			slots.push({ container: block, priority, order: order++ });
+		}
+	};
+
+	if (Array.isArray(payload.tools)) {
+		for (const tool of payload.tools) collectBlock(tool, 30);
+	}
+	if (Array.isArray(payload.system)) {
+		for (const block of payload.system) collectBlock(block, 20);
+	}
+	if (Array.isArray(payload.messages)) {
+		for (let i = 0; i < payload.messages.length; i++) {
+			const message = payload.messages[i];
+			if (!isObject(message)) continue;
+			if (Array.isArray(message.content)) {
+				for (const block of message.content) {
+					// Newer messages have higher priority than older messages.
+					collectBlock(block, 10 + i / Math.max(1, payload.messages.length));
+				}
+			}
+		}
+	}
+
+	if (slots.length <= maxBreakpoints) return 0;
+
+	// Sort ascending by priority (lowest priority / oldest first), then by order.
+	const toDrop = [...slots]
+		.sort((a, b) => a.priority - b.priority || a.order - b.order)
+		.slice(0, slots.length - maxBreakpoints);
+
+	for (const slot of toDrop) {
+		delete slot.container.cache_control;
+	}
+	return toDrop.length;
+}
+
+export interface PrefixDriftReport {
+	driftedFields: string[];
+	turn: number;
+}
+
+interface PrefixSnapshot {
+	model: string;
+	system: string;
+	tools: string;
+	toolChoice: string;
+	thinking: string;
+	outputConfig: string;
+	messageHashes: string[];
+	turn: number;
+}
+
+function sha256Short(value: unknown): string {
+	return createHash("sha256")
+		.update(JSON.stringify(value) ?? "undefined")
+		.digest("hex")
+		.slice(0, 16);
+}
+
+function stripVolatileCacheControl(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(stripVolatileCacheControl);
+	if (!isObject(value)) return value;
+	const out: JsonObject = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if (key === "cache_control") continue;
+		out[key] = stripVolatileCacheControl(entry);
+	}
+	return out;
+}
+
+function stableSystemPrefix(system: unknown): unknown {
+	if (!Array.isArray(system)) return system;
+	// Exclude system[0] when it is the per-request billing header (cc_version/cch).
+	const first = system[0];
+	const rest =
+		isObject(first) &&
+		typeof first.text === "string" &&
+		first.text.startsWith("x-anthropic-billing-header: ")
+			? system.slice(1)
+			: system;
+	return stripVolatileCacheControl(rest);
+}
+
+/**
+ * Tracks prompt prefix stability across consecutive turns in a session and
+ * pinpoints the exact field that broke the prefix cache when drift occurs.
+ */
+export class PrefixDriftTracker {
+	private readonly sessions = new Map<string, PrefixSnapshot>();
+
+	observe(
+		sessionId: string,
+		payload: JsonObject,
+	): PrefixDriftReport | undefined {
+		const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
+		const next: PrefixSnapshot = {
+			model: sha256Short(payload.model),
+			system: sha256Short(stableSystemPrefix(payload.system)),
+			tools: sha256Short(stripVolatileCacheControl(payload.tools)),
+			toolChoice: sha256Short(payload.tool_choice),
+			thinking: sha256Short(payload.thinking),
+			outputConfig: sha256Short(payload.output_config),
+			messageHashes: rawMessages.map((m) =>
+				sha256Short(stripVolatileCacheControl(m)),
+			),
+			turn: (this.sessions.get(sessionId)?.turn ?? 0) + 1,
+		};
+
+		const prev = this.sessions.get(sessionId);
+		this.sessions.set(sessionId, next);
+		if (!prev) return undefined;
+
+		const driftedFields: string[] = [];
+		if (prev.model !== next.model) driftedFields.push("model");
+		if (prev.system !== next.system) driftedFields.push("system");
+		if (prev.tools !== next.tools) driftedFields.push("tools");
+		if (prev.toolChoice !== next.toolChoice) driftedFields.push("tool_choice");
+		if (prev.thinking !== next.thinking) driftedFields.push("thinking");
+		if (prev.outputConfig !== next.outputConfig)
+			driftedFields.push("output_config");
+
+		// A normal continuation keeps all prior messages intact and appends new ones.
+		// Compaction (fewer messages than before) is expected, not silent drift.
+		if (next.messageHashes.length >= prev.messageHashes.length) {
+			for (let i = 0; i < prev.messageHashes.length; i++) {
+				if (prev.messageHashes[i] !== next.messageHashes[i]) {
+					driftedFields.push(`messages[${i}]`);
+					break;
+				}
+			}
+		}
+
+		return driftedFields.length > 0
+			? { driftedFields, turn: next.turn }
+			: undefined;
+	}
+
+	clear(sessionId: string): void {
+		this.sessions.delete(sessionId);
+	}
+}
+
+export interface RateLimitSnapshot {
+	status?: string;
+	fiveHourUtilization?: number;
+	fiveHourReset?: number;
+	sevenDayUtilization?: number;
+	sevenDayReset?: number;
+	requestsRemaining?: number;
+	retryAfterSeconds?: number;
+	updatedAt: number;
+}
+
+function parseOptionalNumber(value: string | null): number | undefined {
+	if (!value) return undefined;
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * Extracts only non-sensitive rate-limit and quota telemetry headers from an
+ * Anthropic HTTP response. Never inspects or retains auth/token/cookie headers.
+ */
+export function parseAnthropicRateLimitHeaders(
+	headers: Headers,
+	now = Date.now(),
+): RateLimitSnapshot | undefined {
+	const status = headers.get("anthropic-ratelimit-unified-status") ?? undefined;
+	const fiveHourUtilization = parseOptionalNumber(
+		headers.get("anthropic-ratelimit-unified-5h-utilization"),
+	);
+	const fiveHourReset = parseOptionalNumber(
+		headers.get("anthropic-ratelimit-unified-5h-reset"),
+	);
+	const sevenDayUtilization = parseOptionalNumber(
+		headers.get("anthropic-ratelimit-unified-7d-utilization"),
+	);
+	const sevenDayReset = parseOptionalNumber(
+		headers.get("anthropic-ratelimit-unified-7d-reset"),
+	);
+	const requestsRemaining = parseOptionalNumber(
+		headers.get("anthropic-ratelimit-requests-remaining"),
+	);
+	const retryAfterSeconds = parseOptionalNumber(headers.get("retry-after"));
+
+	if (
+		status === undefined &&
+		fiveHourUtilization === undefined &&
+		fiveHourReset === undefined &&
+		sevenDayUtilization === undefined &&
+		sevenDayReset === undefined &&
+		requestsRemaining === undefined &&
+		retryAfterSeconds === undefined
+	) {
+		return undefined;
+	}
+
+	return {
+		...(status !== undefined ? { status } : {}),
+		...(fiveHourUtilization !== undefined ? { fiveHourUtilization } : {}),
+		...(fiveHourReset !== undefined ? { fiveHourReset } : {}),
+		...(sevenDayUtilization !== undefined ? { sevenDayUtilization } : {}),
+		...(sevenDayReset !== undefined ? { sevenDayReset } : {}),
+		...(requestsRemaining !== undefined ? { requestsRemaining } : {}),
+		...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+		updatedAt: now,
+	};
+}
+
+export interface PayloadAudit {
+	totalEstimatedTokens: number;
+	toolsTokens: number;
+	toolCount: number;
+	systemTokens: number;
+	toolResultTokens: number;
+	thinkingTokens: number;
+	conversationTokens: number;
+	cacheBreakpoints: number;
+	longTtlBreakpoints: number;
+	topTools: Array<{ name: string; tokens: number }>;
+}
+
+function estimateTokensFromValue(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return Math.ceil(value.length / 4);
+	try {
+		return Math.ceil(JSON.stringify(value).length / 4);
+	} catch {
+		return 0;
+	}
+}
+
+export function auditAnthropicPayload(payload: JsonObject): PayloadAudit {
+	let toolsTokens = 0;
+	let toolCount = 0;
+	let systemTokens = 0;
+	let toolResultTokens = 0;
+	let thinkingTokens = 0;
+	let conversationTokens = 0;
+	let cacheBreakpoints = 0;
+	let longTtlBreakpoints = 0;
+	const toolSizes: Array<{ name: string; tokens: number }> = [];
+
+	const countCC = (block: unknown) => {
+		if (!isObject(block) || block.cache_control == null) return;
+		cacheBreakpoints++;
+		if (isObject(block.cache_control) && block.cache_control.ttl === "1h") {
+			longTtlBreakpoints++;
+		}
+	};
+
+	if (Array.isArray(payload.tools)) {
+		toolCount = payload.tools.length;
+		for (const tool of payload.tools) {
+			countCC(tool);
+			const tokens = estimateTokensFromValue(tool);
+			toolsTokens += tokens;
+			if (isObject(tool) && typeof tool.name === "string") {
+				toolSizes.push({ name: tool.name, tokens });
+			}
+		}
+	}
+
+	if (Array.isArray(payload.system)) {
+		for (const block of payload.system) {
+			countCC(block);
+			systemTokens += estimateTokensFromValue(block);
+		}
+	} else if (typeof payload.system === "string") {
+		systemTokens += estimateTokensFromValue(payload.system);
+	}
+
+	if (Array.isArray(payload.messages)) {
+		for (const msg of payload.messages) {
+			if (!isObject(msg)) continue;
+			if (typeof msg.content === "string") {
+				conversationTokens += estimateTokensFromValue(msg.content);
+				continue;
+			}
+			if (!Array.isArray(msg.content)) continue;
+			for (const block of msg.content) {
+				countCC(block);
+				const tokens = estimateTokensFromValue(block);
+				if (isObject(block) && block.type === "tool_result") {
+					toolResultTokens += tokens;
+				} else if (
+					isObject(block) &&
+					(block.type === "thinking" || block.type === "redacted_thinking")
+				) {
+					thinkingTokens += tokens;
+				} else {
+					conversationTokens += tokens;
+				}
+			}
+		}
+	}
+
+	toolSizes.sort((a, b) => b.tokens - a.tokens);
+	const totalEstimatedTokens =
+		toolsTokens +
+		systemTokens +
+		toolResultTokens +
+		thinkingTokens +
+		conversationTokens;
+
+	return {
+		totalEstimatedTokens,
+		toolsTokens,
+		toolCount,
+		systemTokens,
+		toolResultTokens,
+		thinkingTokens,
+		conversationTokens,
+		cacheBreakpoints,
+		longTtlBreakpoints,
+		topTools: toolSizes.slice(0, 5),
+	};
+}
+
+export type CacheMissReason =
+	| "ttl-expired"
+	| "prefix-drift"
+	| "mcp-tools-changed"
+	| "compaction"
+	| "server-evicted";
+
+export interface CacheMissForensics {
+	reason: CacheMissReason;
+	cacheWriteTokens: number;
+	detail?: string;
+}
+
+export interface TelemetrySummary {
+	requests: number;
+	rateLimitedResponses: number;
+	breakpointsTrimmed: number;
+	thinkingBlocksStripped: number;
+	systemMutationsQuarantined: number;
+	duplicateReadsCollapsed: number;
+	duplicateReadsTokensSaved: number;
+	coldImagesEvicted: number;
+	coldImagesBytesSaved: number;
+	cacheWarmsSuppressed: number;
+	streamStallsAborted: number;
+	microcompactCleared: number;
+	microcompactTokensSaved: number;
+	oversizedOutputsSpilled: number;
+	oversizedOutputsTokensSaved: number;
+	toolHygieneCharsSaved: number;
+	effortDowngrades: number;
+	messageTtlRatchets: number;
+	driftEvents: number;
+	lastDrift?: PrefixDriftReport;
+	rateLimits?: RateLimitSnapshot;
+	lastResponseAt?: number;
+	lastCacheTtlMs: number;
+	lastPayloadAudit?: PayloadAudit;
+	missForensics: Record<CacheMissReason, number>;
+	lastMissForensics?: CacheMissForensics;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	cacheWrite5mTokens: number;
+	cacheWrite1hTokens: number;
+	inputTokens: number;
+	lastTurnPromptTokens: number;
+	effectiveQuotaMultiplier: number;
+}
+
+function formatDurationShort(ms: number): string {
+	const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+	const minutes = Math.floor(totalSeconds / 60);
+	const seconds = totalSeconds % 60;
+	if (minutes >= 60) {
+		const hours = Math.floor(minutes / 60);
+		return `${hours}h${minutes % 60}m`;
+	}
+	if (minutes > 0) return `${minutes}m${String(seconds).padStart(2, "0")}s`;
+	return `${seconds}s`;
+}
+
+export class PiBlackTelemetry {
+	private requests = 0;
+	private rateLimitedResponses = 0;
+	private breakpointsTrimmed = 0;
+	private thinkingBlocksStripped = 0;
+	private systemMutationsQuarantined = 0;
+	private duplicateReadsCollapsed = 0;
+	private duplicateReadsTokensSaved = 0;
+	private coldImagesEvicted = 0;
+	private coldImagesBytesSaved = 0;
+	private cacheWarmsSuppressed = 0;
+	private streamStallsAborted = 0;
+	private microcompactCleared = 0;
+	private microcompactTokensSaved = 0;
+	private oversizedOutputsSpilled = 0;
+	private oversizedOutputsTokensSaved = 0;
+	private toolHygieneCharsSaved = 0;
+	private effortDowngrades = 0;
+	private messageTtlRatchets = 0;
+	private pendingSavedTokensForLedger = 0;
+	private readonly ratchetedSessions = new Set<string>();
+	private readonly headlessSessions = new Set<string>();
+	private driftEvents = 0;
+	private lastDrift: PrefixDriftReport | undefined;
+	private pendingDriftAlert: PrefixDriftReport | undefined;
+	private turnHadDrift = false;
+	private pendingMcpToolsChange = false;
+	private pendingCompaction = false;
+	private previousResponseAt: number | undefined;
+	private rateLimits: RateLimitSnapshot | undefined;
+	private lastResponseAt: number | undefined;
+	private lastCacheTtlMs = 5 * 60 * 1000;
+	private lastPayloadAudit: PayloadAudit | undefined;
+	private readonly missForensics: Record<CacheMissReason, number> = {
+		"ttl-expired": 0,
+		"prefix-drift": 0,
+		"mcp-tools-changed": 0,
+		compaction: 0,
+		"server-evicted": 0,
+	};
+	private lastMissForensics: CacheMissForensics | undefined;
+	private cacheReadTokens = 0;
+	private cacheWriteTokens = 0;
+	private cacheWrite5mTokens = 0;
+	private cacheWrite1hTokens = 0;
+	private inputTokens = 0;
+	private lastTurnPromptTokens = 0;
+	private usageTurns = 0;
+	private readonly haikuWarnedSessions = new Set<string>();
+	private readonly warmPingPins = new Map<string, WarmPingSnapshot>();
+	private readonly driftTracker = new PrefixDriftTracker();
+
+	recordPayload(
+		sessionId: string | undefined,
+		payload: JsonObject,
+		meta?: {
+			effectiveMessageTtlMs?: number;
+			effortDowngraded?: boolean;
+			breakpointsTrimmed?: number;
+			systemQuarantined?: boolean;
+			warmPingSnapshot?: WarmPingSnapshot;
+			isWarmPing?: boolean;
+		},
+	): number {
+		const trimmed =
+			meta?.breakpointsTrimmed !== undefined
+				? meta.breakpointsTrimmed
+				: enforceCacheControlBudget(payload);
+		this.breakpointsTrimmed += trimmed;
+		if (meta?.effectiveMessageTtlMs !== undefined) {
+			this.lastCacheTtlMs = meta.effectiveMessageTtlMs;
+		}
+		if (meta?.effortDowngraded) {
+			this.effortDowngrades++;
+		}
+		if (meta?.systemQuarantined) {
+			this.systemMutationsQuarantined++;
+		}
+		if (sessionId && meta?.warmPingSnapshot && !meta.isWarmPing) {
+			this.warmPingPins.set(sessionId, meta.warmPingSnapshot);
+		}
+		this.lastPayloadAudit = auditAnthropicPayload(payload);
+		this.turnHadDrift = false;
+		if (sessionId && !meta?.isWarmPing) {
+			const drift = this.driftTracker.observe(sessionId, payload);
+			if (drift) {
+				this.driftEvents++;
+				this.lastDrift = drift;
+				this.pendingDriftAlert = drift;
+				this.turnHadDrift = true;
+			}
+		}
+		return trimmed;
+	}
+
+	getWarmPingPin(sessionId: string | undefined): WarmPingSnapshot | undefined {
+		return sessionId ? this.warmPingPins.get(sessionId) : undefined;
+	}
+
+	restoreWarmth(
+		sessionId: string,
+		state: SessionWarmthState | undefined,
+	): void {
+		if (!state) return;
+		if (
+			this.lastResponseAt === undefined ||
+			state.lastResponseAt > this.lastResponseAt
+		) {
+			this.lastResponseAt = state.lastResponseAt;
+			this.lastCacheTtlMs = state.lastCacheTtlMs;
+		}
+		if (state.warmPingSnapshot && !this.warmPingPins.has(sessionId)) {
+			this.warmPingPins.set(sessionId, state.warmPingSnapshot);
+		}
+		if (state.messageTtlRatcheted) {
+			this.ratchetedSessions.add(sessionId);
+		}
+	}
+
+	buildWarmthState(sessionId: string): SessionWarmthState | undefined {
+		if (this.lastResponseAt === undefined) return undefined;
+		const pin = this.warmPingPins.get(sessionId);
+		const ratcheted = this.ratchetedSessions.has(sessionId);
+		return {
+			version: 1,
+			lastResponseAt: this.lastResponseAt,
+			lastCacheTtlMs: this.lastCacheTtlMs,
+			...(pin ? { warmPingSnapshot: pin } : {}),
+			...(ratcheted ? { messageTtlRatcheted: true } : {}),
+		};
+	}
+
+	setSessionHeadless(sessionId: string, headless: boolean): void {
+		if (headless) this.headlessSessions.add(sessionId);
+		else this.headlessSessions.delete(sessionId);
+	}
+
+	isSessionHeadless(sessionId: string | undefined): boolean {
+		return sessionId ? this.headlessSessions.has(sessionId) : false;
+	}
+
+	isMessageTtlRatcheted(sessionId: string | undefined): boolean {
+		return sessionId ? this.ratchetedSessions.has(sessionId) : false;
+	}
+
+	ratchetMessageTtl(sessionId: string): boolean {
+		if (this.ratchetedSessions.has(sessionId)) return false;
+		this.ratchetedSessions.add(sessionId);
+		this.messageTtlRatchets++;
+		return true;
+	}
+
+	consumePendingDriftAlert(): PrefixDriftReport | undefined {
+		const alert = this.pendingDriftAlert;
+		this.pendingDriftAlert = undefined;
+		return alert;
+	}
+
+	recordResponse(status: number, headers: Headers, now = Date.now()): void {
+		this.requests++;
+		if (status >= 200 && status < 300) {
+			this.previousResponseAt = this.lastResponseAt;
+			this.lastResponseAt = now;
+		}
+		if (status === 429) this.rateLimitedResponses++;
+		const parsed = parseAnthropicRateLimitHeaders(headers, now);
+		if (parsed) this.rateLimits = parsed;
+	}
+
+	recordUsage(
+		usage: {
+			input?: number;
+			cacheRead?: number;
+			cacheWrite?: number;
+			cacheWrite1h?: number;
+		},
+		now = Date.now(),
+		sessionId?: string,
+	): CacheMissForensics | undefined {
+		this.usageTurns++;
+		const input = usage.input ?? 0;
+		const cacheRead = usage.cacheRead ?? 0;
+		const cacheWrite = usage.cacheWrite ?? 0;
+		const cacheWrite1h = Math.min(
+			cacheWrite,
+			Math.max(0, usage.cacheWrite1h ?? 0),
+		);
+		const cacheWrite5m = Math.max(0, cacheWrite - cacheWrite1h);
+
+		this.inputTokens += input;
+		this.cacheReadTokens += cacheRead;
+		this.cacheWriteTokens += cacheWrite;
+		this.cacheWrite1hTokens += cacheWrite1h;
+		this.cacheWrite5mTokens += cacheWrite5m;
+		const prevPrompt = this.lastTurnPromptTokens;
+		this.lastTurnPromptTokens = input + cacheRead + cacheWrite;
+
+		let classified: CacheMissForensics | undefined;
+		// Classify unexpected large cache writes on turns after the first.
+		if (
+			this.usageTurns > 1 &&
+			cacheWrite >= CACHE_MISS_FORENSICS_MIN_TOKENS &&
+			prevPrompt > 0 &&
+			cacheRead < prevPrompt * 0.75
+		) {
+			const elapsed =
+				this.previousResponseAt !== undefined
+					? now - this.previousResponseAt
+					: 0;
+			if (this.pendingCompaction) {
+				classified = { reason: "compaction", cacheWriteTokens: cacheWrite };
+			} else if (this.pendingMcpToolsChange) {
+				classified = {
+					reason: "mcp-tools-changed",
+					cacheWriteTokens: cacheWrite,
+				};
+			} else if (this.turnHadDrift && this.lastDrift) {
+				classified = {
+					reason: "prefix-drift",
+					cacheWriteTokens: cacheWrite,
+					detail: this.lastDrift.driftedFields.join(", "),
+				};
+			} else if (
+				this.previousResponseAt !== undefined &&
+				elapsed > this.lastCacheTtlMs
+			) {
+				classified = {
+					reason: "ttl-expired",
+					cacheWriteTokens: cacheWrite,
+					detail: `idle ${formatDurationShort(elapsed)}`,
+				};
+			} else {
+				classified = {
+					reason: "server-evicted",
+					cacheWriteTokens: cacheWrite,
+				};
+			}
+			this.missForensics[classified.reason]++;
+			this.lastMissForensics = classified;
+			// Self-tuning auto TTL: after even one ttl-expired miss on 5m TTL,
+			// ratchet this session's message TTL to 1h automatically.
+			if (
+				classified.reason === "ttl-expired" &&
+				this.lastCacheTtlMs <= 5 * 60 * 1000 &&
+				sessionId
+			) {
+				this.ratchetMessageTtl(sessionId);
+			}
+		}
+		this.pendingCompaction = false;
+		this.pendingMcpToolsChange = false;
+		return classified;
+	}
+
+	checkHaikuPricingCliff(
+		sessionId: string,
+		modelId: string | undefined,
+		promptTokens: number,
+	): string | undefined {
+		if (!modelId || !/haiku/iu.test(modelId)) return undefined;
+		if (promptTokens < HAIKU_LONG_CONTEXT_WARNING_TOKENS) return undefined;
+		if (this.haikuWarnedSessions.has(sessionId)) return undefined;
+		this.haikuWarnedSessions.add(sessionId);
+		return `Pi Black: ${modelId} is at ~${promptTokens.toLocaleString()} prompt tokens (approaching the 100k 5x pricing cliff). Consider /pi-black microcompact or /compact.`;
+	}
+
+	recordThinkingStripped(count: number): void {
+		if (count > 0) this.thinkingBlocksStripped += count;
+	}
+
+	recordMicrocompact(clearedCount: number, estimatedTokensSaved: number): void {
+		if (clearedCount > 0) this.microcompactCleared += clearedCount;
+		if (estimatedTokensSaved > 0) {
+			this.microcompactTokensSaved += estimatedTokensSaved;
+			this.pendingSavedTokensForLedger += estimatedTokensSaved;
+		}
+	}
+
+	recordOversizedOutputSpilled(estimatedTokensSaved: number): void {
+		this.oversizedOutputsSpilled++;
+		if (estimatedTokensSaved > 0) {
+			this.oversizedOutputsTokensSaved += estimatedTokensSaved;
+			this.pendingSavedTokensForLedger += estimatedTokensSaved;
+		}
+	}
+
+	recordColdImagesEvicted(count: number, bytesSaved: number): void {
+		if (count > 0) {
+			this.coldImagesEvicted += count;
+			this.pendingSavedTokensForLedger += count * 1_600;
+		}
+		if (bytesSaved > 0) this.coldImagesBytesSaved += bytesSaved;
+	}
+
+	recordDuplicateReadCollapsed(estimatedTokensSaved: number): void {
+		this.duplicateReadsCollapsed++;
+		if (estimatedTokensSaved > 0) {
+			this.duplicateReadsTokensSaved += estimatedTokensSaved;
+			this.pendingSavedTokensForLedger += estimatedTokensSaved;
+		}
+	}
+
+	recordToolHygieneSaved(charsSaved: number): void {
+		if (charsSaved > 0) {
+			this.toolHygieneCharsSaved += charsSaved;
+			this.pendingSavedTokensForLedger += Math.ceil(charsSaved / 4);
+		}
+	}
+
+	consumePendingSavedTokensForLedger(): number {
+		const saved = this.pendingSavedTokensForLedger;
+		this.pendingSavedTokensForLedger = 0;
+		return saved;
+	}
+
+	recordCacheWarmSuppressed(): void {
+		this.cacheWarmsSuppressed++;
+	}
+
+	recordStreamStallAborted(): void {
+		this.streamStallsAborted++;
+	}
+
+	recordMcpToolsChanged(): void {
+		this.pendingMcpToolsChange = true;
+	}
+
+	recordCompaction(): void {
+		this.pendingCompaction = true;
+	}
+
+	observedCachedTokens(): number {
+		return this.lastTurnPromptTokens;
+	}
+
+	effectiveQuotaMultiplier(): number {
+		const rawPrompt =
+			this.inputTokens + this.cacheReadTokens + this.cacheWriteTokens;
+		if (rawPrompt <= 0) return 1;
+		const effectiveUnits =
+			this.inputTokens * 1.0 +
+			this.cacheReadTokens * 0.1 +
+			this.cacheWrite5mTokens * 1.25 +
+			this.cacheWrite1hTokens * 2.0;
+		if (effectiveUnits <= 0) return 1;
+		return rawPrompt / effectiveUnits;
+	}
+
+	clearSession(sessionId: string): void {
+		this.driftTracker.clear(sessionId);
+		this.warmPingPins.delete(sessionId);
+		this.haikuWarnedSessions.delete(sessionId);
+		this.ratchetedSessions.delete(sessionId);
+		this.headlessSessions.delete(sessionId);
+	}
+
+	snapshot(): TelemetrySummary {
+		return {
+			requests: this.requests,
+			rateLimitedResponses: this.rateLimitedResponses,
+			breakpointsTrimmed: this.breakpointsTrimmed,
+			thinkingBlocksStripped: this.thinkingBlocksStripped,
+			systemMutationsQuarantined: this.systemMutationsQuarantined,
+			duplicateReadsCollapsed: this.duplicateReadsCollapsed,
+			duplicateReadsTokensSaved: this.duplicateReadsTokensSaved,
+			coldImagesEvicted: this.coldImagesEvicted,
+			coldImagesBytesSaved: this.coldImagesBytesSaved,
+			cacheWarmsSuppressed: this.cacheWarmsSuppressed,
+			streamStallsAborted: this.streamStallsAborted,
+			microcompactCleared: this.microcompactCleared,
+			microcompactTokensSaved: this.microcompactTokensSaved,
+			oversizedOutputsSpilled: this.oversizedOutputsSpilled,
+			oversizedOutputsTokensSaved: this.oversizedOutputsTokensSaved,
+			toolHygieneCharsSaved: this.toolHygieneCharsSaved,
+			effortDowngrades: this.effortDowngrades,
+			messageTtlRatchets: this.messageTtlRatchets,
+			driftEvents: this.driftEvents,
+			...(this.lastDrift ? { lastDrift: this.lastDrift } : {}),
+			...(this.rateLimits ? { rateLimits: this.rateLimits } : {}),
+			...(this.lastResponseAt !== undefined
+				? { lastResponseAt: this.lastResponseAt }
+				: {}),
+			lastCacheTtlMs: this.lastCacheTtlMs,
+			...(this.lastPayloadAudit
+				? { lastPayloadAudit: this.lastPayloadAudit }
+				: {}),
+			missForensics: { ...this.missForensics },
+			...(this.lastMissForensics
+				? { lastMissForensics: this.lastMissForensics }
+				: {}),
+			cacheReadTokens: this.cacheReadTokens,
+			cacheWriteTokens: this.cacheWriteTokens,
+			cacheWrite5mTokens: this.cacheWrite5mTokens,
+			cacheWrite1hTokens: this.cacheWrite1hTokens,
+			inputTokens: this.inputTokens,
+			lastTurnPromptTokens: this.lastTurnPromptTokens,
+			effectiveQuotaMultiplier: this.effectiveQuotaMultiplier(),
+		};
+	}
+
+	formatFooterStatus(
+		ttlMode: "auto" | "5m" | "1h",
+		now = Date.now(),
+	): string | undefined {
+		const snap = this.snapshot();
+		const parts: string[] = [];
+		if (snap.rateLimits?.fiveHourUtilization !== undefined) {
+			parts.push(
+				`5h:${Math.round(snap.rateLimits.fiveHourUtilization * 100)}%`,
+			);
+		}
+		const totalPrompt =
+			snap.inputTokens + snap.cacheReadTokens + snap.cacheWriteTokens;
+		if (totalPrompt > 0) {
+			const hitPct = Math.round((snap.cacheReadTokens / totalPrompt) * 100);
+			if (snap.lastResponseAt !== undefined) {
+				const remaining = snap.lastCacheTtlMs - (now - snap.lastResponseAt);
+				const warmth =
+					remaining > 0 ? formatDurationShort(remaining) : "cold";
+				parts.push(`cache:${hitPct}% (${warmth})`);
+			} else {
+				parts.push(`cache:${hitPct}%`);
+			}
+		} else if (ttlMode !== "5m") {
+			parts.push(`cache:${ttlMode}`);
+		}
+		return parts.length > 0 ? parts.join(" · ") : undefined;
+	}
+
+	formatStatus(info: {
+		version: string;
+		entrypoint: string;
+		identityMode: "env" | "file" | "none";
+		prefixCacheEnabled: boolean;
+		contextManagementMode?: string;
+		contextManagementEnabled?: boolean;
+		thinkingBindingEnabled?: boolean;
+		microcompactEnabled?: boolean;
+		toolHygieneEnabled?: boolean;
+		cacheTtl?: "auto" | "5m" | "1h";
+	}): string {
+		const snap = this.snapshot();
+		const totalPrompt =
+			snap.inputTokens + snap.cacheReadTokens + snap.cacheWriteTokens;
+		const hitRate =
+			totalPrompt > 0
+				? `${((snap.cacheReadTokens / totalPrompt) * 100).toFixed(1)}%`
+				: "n/a";
+		const mileage =
+			totalPrompt > 0
+				? ` · ${snap.effectiveQuotaMultiplier.toFixed(1)}x mileage`
+				: "";
+		const cmLabel =
+			info.contextManagementMode ??
+			(info.contextManagementEnabled ? "cc" : "off");
+		const lines = [
+			`Pi Black: cc_version=${info.version} · entrypoint=${info.entrypoint} · identity=${info.identityMode}`,
+			`Requests: ${snap.requests} (429s: ${snap.rateLimitedResponses}, stalls: ${snap.streamStallsAborted}) · cache hit: ${hitRate}${mileage} (${snap.cacheReadTokens.toLocaleString()} read / ${totalPrompt.toLocaleString()} prompt)${info.cacheTtl ? ` · ttl=${info.cacheTtl}` : ""}`,
+			`Prefix guard: ${snap.driftEvents} drift event(s)${snap.lastDrift ? ` (last turn ${snap.lastDrift.turn}: ${snap.lastDrift.driftedFields.join(", ")})` : ""} · ${snap.systemMutationsQuarantined} sys updates quarantined · ${snap.breakpointsTrimmed} extra cache_control trimmed · ${snap.thinkingBlocksStripped} stale thinking stripped`,
+			`Savings: microcompact=${snap.microcompactCleared} (~${snap.microcompactTokensSaved.toLocaleString()} tok) · dedup_reads=${snap.duplicateReadsCollapsed} (~${snap.duplicateReadsTokensSaved.toLocaleString()} tok) · spill=${snap.oversizedOutputsSpilled} (~${snap.oversizedOutputsTokensSaved.toLocaleString()} tok) · cold_images=${snap.coldImagesEvicted} · hygiene=~${Math.ceil(snap.toolHygieneCharsSaved / 4).toLocaleString()} tok · warms_suppressed=${snap.cacheWarmsSuppressed} · effort_gov=${snap.effortDowngrades}`,
+			`Features: prefixCacheCompaction=${info.prefixCacheEnabled ? "on" : "off"} · contextManagement=${cmLabel} · thinkingBinding=${(info.thinkingBindingEnabled ?? true) ? "on" : "off"} · microcompact=${(info.microcompactEnabled ?? true) ? "on" : "off"} · toolHygiene=${(info.toolHygieneEnabled ?? true) ? "on" : "off"}`,
+		];
+		const forensicsParts = (
+			Object.entries(snap.missForensics) as Array<[CacheMissReason, number]>
+		)
+			.filter(([, count]) => count > 0)
+			.map(([reason, count]) => `${reason}=${count}`);
+		if (forensicsParts.length > 0) {
+			lines.push(`Miss forensics: ${forensicsParts.join(" · ")}`);
+		}
+		if (snap.rateLimits) {
+			const parts: string[] = [];
+			if (snap.rateLimits.status) parts.push(`status=${snap.rateLimits.status}`);
+			if (snap.rateLimits.fiveHourUtilization !== undefined) {
+				parts.push(
+					`5h=${Math.round(snap.rateLimits.fiveHourUtilization * 100)}%`,
+				);
+			}
+			if (snap.rateLimits.sevenDayUtilization !== undefined) {
+				parts.push(
+					`7d=${Math.round(snap.rateLimits.sevenDayUtilization * 100)}%`,
+				);
+			}
+			if (snap.rateLimits.requestsRemaining !== undefined) {
+				parts.push(`req_rem=${snap.rateLimits.requestsRemaining}`);
+			}
+			if (parts.length > 0) lines.push(`Rate limits: ${parts.join(" · ")}`);
+		}
+		return lines.join("\n");
+	}
+
+	formatAudit(): string {
+		const snap = this.snapshot();
+		const audit = snap.lastPayloadAudit;
+		if (!audit) {
+			return "Pi Black audit: no Anthropic OAuth requests observed in this session yet.";
+		}
+		const pct = (n: number) =>
+			audit.totalEstimatedTokens > 0
+				? `${Math.round((n / audit.totalEstimatedTokens) * 100)}%`
+				: "0%";
+		const lines = [
+			`Pi Black Token Audit (~${audit.totalEstimatedTokens.toLocaleString()} est. tokens · ${audit.cacheBreakpoints}/4 cache breakpoints, ${audit.longTtlBreakpoints} × 1h · ${snap.effectiveQuotaMultiplier.toFixed(1)}x quota mileage):`,
+			`  tools (${audit.toolCount}): ~${audit.toolsTokens.toLocaleString()} tok (${pct(audit.toolsTokens)})`,
+			`  system: ~${audit.systemTokens.toLocaleString()} tok (${pct(audit.systemTokens)})`,
+			`  tool_results: ~${audit.toolResultTokens.toLocaleString()} tok (${pct(audit.toolResultTokens)})`,
+			`  thinking: ~${audit.thinkingTokens.toLocaleString()} tok (${pct(audit.thinkingTokens)})`,
+			`  messages: ~${audit.conversationTokens.toLocaleString()} tok (${pct(audit.conversationTokens)})`,
+		];
+		if (audit.topTools.length > 0) {
+			lines.push(
+				`  heaviest tools: ${audit.topTools.map((t) => `${t.name} (~${t.tokens.toLocaleString()})`).join(", ")}`,
+			);
+		}
+		lines.push(
+			`  session savings: ~${snap.microcompactTokensSaved.toLocaleString()} tok microcompacted (${snap.microcompactCleared}), ~${snap.duplicateReadsTokensSaved.toLocaleString()} tok dup-reads (${snap.duplicateReadsCollapsed}), ${snap.coldImagesEvicted} old images (${Math.round(snap.coldImagesBytesSaved / 1024)} KB), ~${Math.ceil(snap.toolHygieneCharsSaved / 4).toLocaleString()} tok terminal noise`,
+		);
+		if (snap.lastMissForensics) {
+			const detail = snap.lastMissForensics.detail
+				? ` (${snap.lastMissForensics.detail})`
+				: "";
+			lines.push(
+				`  last major cache miss: ${snap.lastMissForensics.reason}${detail} (+${snap.lastMissForensics.cacheWriteTokens.toLocaleString()} write tok)`,
+			);
+		}
+		return lines.join("\n");
+	}
+}

@@ -1,0 +1,224 @@
+import type { Context, Provider } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it, vi } from "vitest";
+import piBlack from "../extensions/pi-black.ts";
+import {
+	CONTEXT_MANAGEMENT_BETA,
+	resolveContextManagementEnabled,
+	toClaudeCodeToolName,
+	transformClaudeCodePayload,
+} from "../src/claude-code-protocol.ts";
+import {
+	enforceCacheControlBudget,
+	MAX_ANTHROPIC_CACHE_BREAKPOINTS,
+	PiBlackTelemetry,
+	PrefixDriftTracker,
+	parseAnthropicRateLimitHeaders,
+} from "../src/telemetry.ts";
+
+describe("prefix-cache breakpoint guard, drift detector, and telemetry", () => {
+	it("enforces the 4-breakpoint Anthropic cache_control budget while keeping system/tools/newest messages", () => {
+		const payload: Record<string, unknown> = {
+			tools: [
+				{ name: "Read", cache_control: { type: "ephemeral" } },
+			],
+			system: [
+				{ type: "text", text: "System", cache_control: { type: "ephemeral" } },
+			],
+			messages: [
+				{
+					role: "user",
+					content: [{ type: "text", text: "old-1", cache_control: { type: "ephemeral" } }],
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: "old-2", cache_control: { type: "ephemeral" } }],
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: "mid", cache_control: { type: "ephemeral" } }],
+				},
+				{
+					role: "user",
+					content: [{ type: "text", text: "newest", cache_control: { type: "ephemeral" } }],
+				},
+			],
+		};
+
+		const trimmed = enforceCacheControlBudget(
+			payload,
+			MAX_ANTHROPIC_CACHE_BREAKPOINTS,
+		);
+		expect(trimmed).toBe(2);
+		expect((payload.tools as Array<Record<string, unknown>>)[0].cache_control).toBeDefined();
+		expect((payload.system as Array<Record<string, unknown>>)[0].cache_control).toBeDefined();
+		const messages = payload.messages as Array<{
+			content: Array<Record<string, unknown>>;
+		}>;
+		expect(messages[0].content[0].cache_control).toBeUndefined();
+		expect(messages[1].content[0].cache_control).toBeUndefined();
+		expect(messages[2].content[0].cache_control).toBeDefined();
+		expect(messages[3].content[0].cache_control).toBeDefined();
+	});
+
+	it("detects prefix-cache drift and ignores volatile billing headers and moving cache_control", () => {
+		const tracker = new PrefixDriftTracker();
+		const base = {
+			model: "claude-opus-5-5",
+			system: [
+				{
+					type: "text",
+					text: "x-anthropic-billing-header: cc_version=2.1.336.b06; cc_entrypoint=cli; cch=11111;",
+				},
+				{ type: "text", text: "Agent SDK" },
+				{ type: "text", text: "Stable system", cache_control: { type: "ephemeral" } },
+			],
+			tools: [{ name: "Read" }],
+			thinking: { type: "adaptive" },
+			messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }],
+		};
+
+		expect(tracker.observe("s1", base)).toBeUndefined();
+
+		// Turn 2: new cch, cache_control moved, new message appended -> NO drift.
+		expect(
+			tracker.observe("s1", {
+				...base,
+				system: [
+					{
+						type: "text",
+						text: "x-anthropic-billing-header: cc_version=2.1.336.b06; cc_entrypoint=cli; cch=22222;",
+					},
+					base.system[1],
+					base.system[2],
+				],
+				messages: [
+					{ role: "user", content: [{ type: "text", text: "hi" }] },
+					{ role: "assistant", content: [{ type: "text", text: "hello" }] },
+				],
+			}),
+		).toBeUndefined();
+
+		// Turn 3: tool list changed + system changed -> reports both fields.
+		const drift = tracker.observe("s1", {
+			...base,
+			system: [
+				base.system[0],
+				base.system[1],
+				{ type: "text", text: "Mutated system" },
+			],
+			tools: [{ name: "Read" }, { name: "Bash" }],
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "hi" }] },
+				{ role: "assistant", content: [{ type: "text", text: "hello" }] },
+				{ role: "user", content: "next" },
+			],
+		});
+		expect(drift).toEqual({ driftedFields: ["system", "tools"], turn: 3 });
+	});
+
+	it("parses non-sensitive Anthropic rate-limit headers and formats /pi-black status", async () => {
+		const headers = new Headers({
+			"anthropic-ratelimit-unified-status": "allowed",
+			"anthropic-ratelimit-unified-5h-utilization": "0.42",
+			"anthropic-ratelimit-unified-7d-utilization": "0.18",
+			"anthropic-ratelimit-requests-remaining": "95",
+			authorization: "Bearer secret-never-logged",
+		});
+		const parsed = parseAnthropicRateLimitHeaders(headers, 1000);
+		expect(parsed).toEqual({
+			status: "allowed",
+			fiveHourUtilization: 0.42,
+			sevenDayUtilization: 0.18,
+			requestsRemaining: 95,
+			updatedAt: 1000,
+		});
+
+		const telemetry = new PiBlackTelemetry();
+		telemetry.recordResponse(200, headers);
+		telemetry.recordUsage({ input: 500, cacheRead: 9500, cacheWrite: 0 });
+		const text = telemetry.formatStatus({
+			version: "2.1.336",
+			entrypoint: "cli",
+			identityMode: "file",
+			prefixCacheEnabled: true,
+			contextManagementEnabled: false,
+		});
+		expect(text).toContain("cc_version=2.1.336");
+		expect(text).toContain("cache hit: 95.0%");
+		expect(text).toContain("5h=42%");
+		expect(text).toContain("7d=18%");
+		expect(text).not.toContain("secret-never-logged");
+
+		// Verify /pi-black command registers and notifies cleanly.
+		const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
+		const pi = {
+			registerProvider: vi.fn<(provider: Provider) => void>(),
+			on: vi.fn(),
+			registerCommand: vi.fn((name: string, cmd: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+				commands.set(name, cmd);
+			}),
+		} as unknown as ExtensionAPI;
+		piBlack(pi);
+		expect(commands.has("pi-black")).toBe(true);
+		const notify = vi.fn();
+		await commands.get("pi-black")?.handler("", {
+			cwd: "/tmp",
+			ui: { notify },
+		} as unknown as ExtensionContext);
+		expect(notify).toHaveBeenCalledOnce();
+		expect(String(notify.mock.calls[0][0])).toContain("Pi Black:");
+	});
+
+	it("supports default cc and aggressive context_management parity and 2.1.336 tool name mapping", async () => {
+		expect(resolveContextManagementEnabled({})).toBe(true);
+		expect(
+			resolveContextManagementEnabled({ PI_BLACK_CONTEXT_MANAGEMENT: "0" }),
+		).toBe(false);
+		expect(toClaudeCodeToolName("agent")).toBe("Agent");
+		expect(toClaudeCodeToolName("schedulewakeup")).toBe("ScheduleWakeup");
+		expect(toClaudeCodeToolName("toolsearch")).toBe("ToolSearch");
+		expect(toClaudeCodeToolName("workflow")).toBe("Workflow");
+		expect(toClaudeCodeToolName("custom_tool")).toBe("custom_tool");
+
+		const ctx: Context = {
+			messages: [{ role: "user", content: "hi", timestamp: 1 }],
+		};
+		const transformed = await transformClaudeCodePayload(
+			{
+				model: "claude-opus-5-5",
+				messages: [{ role: "user", content: "hi" }],
+				thinking: { type: "adaptive", display: "summarized" },
+				betas: ["claude-code-20250219", "oauth-2025-04-20"],
+			},
+			ctx,
+			undefined,
+			undefined,
+		);
+		expect(transformed.thinking).toEqual({
+			type: "adaptive",
+			display: "omitted",
+		});
+		expect(transformed.context_management).toEqual({
+			edits: [{ type: "clear_thinking_20251015", keep: "all" }],
+		});
+		expect(transformed.betas).toContain(CONTEXT_MANAGEMENT_BETA);
+
+		const aggressive = await transformClaudeCodePayload(
+			{
+				model: "claude-opus-5-5",
+				messages: [{ role: "user", content: "hi" }],
+				thinking: { type: "adaptive" },
+				betas: ["claude-code-20250219", "oauth-2025-04-20"],
+			},
+			ctx,
+			undefined,
+			undefined,
+			{ contextManagement: "aggressive" },
+		);
+		expect(
+			(aggressive.context_management as { edits: Array<{ type: string }> })
+				.edits.map((e) => e.type),
+		).toEqual(["clear_thinking_20251015", "clear_tool_uses_20250919"]);
+	});
+});
