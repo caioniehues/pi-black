@@ -400,11 +400,11 @@ describe("cache TTL session toggle", () => {
 			sessionManager: { getBranch: () => branch },
 		};
 
-		// No saved entry -> stays in default hybrid "auto" mode without forcing PI_CACHE_RETENTION
+		// No saved entry -> stays in default "5m" mode without forcing PI_CACHE_RETENTION
 		handlers.get("session_start")?.({}, ctx);
 		expect(env.PI_CACHE_RETENTION).toBeUndefined();
-		expect(currentCacheTtl(env)).toBe("auto");
-		expect(statuses.at(-1)).toEqual(["pi-black-cache-ttl", "cache:auto"]);
+		expect(currentCacheTtl(env)).toBe("5m");
+		expect(statuses.at(-1)).toEqual(["pi-black-cache-ttl", undefined]);
 
 		// Saved "1h" entry -> restores "long" and sets status pill
 		branch.push({
@@ -422,8 +422,10 @@ describe("cache TTL session toggle", () => {
 	it("cycles and sets cache TTL via /pi-black ttl [auto|5m|1h]", async () => {
 		const previousRetention = process.env.PI_CACHE_RETENTION;
 		const previousBlackTtl = process.env.PI_BLACK_CACHE_TTL;
+		const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 		delete process.env.PI_CACHE_RETENTION;
 		delete process.env.PI_BLACK_CACHE_TTL;
+		process.env.PI_CODING_AGENT_DIR = "/nonexistent-pi-black-test-dir";
 		try {
 			const commands = new Map<
 				string,
@@ -462,7 +464,12 @@ describe("cache TTL session toggle", () => {
 				},
 			};
 
-			// Cycle auto -> 1h
+			// Cycle 5m -> auto -> 1h
+			await cmd?.handler("ttl", ctx);
+			expect(process.env.PI_CACHE_RETENTION).toBeUndefined();
+			expect(appended.at(-1)).toEqual([CACHE_TTL_ENTRY_TYPE, { ttl: "auto" }]);
+			expect(statuses.at(-1)).toEqual(["pi-black-cache-ttl", "cache:auto"]);
+
 			await cmd?.handler("ttl", ctx);
 			expect(process.env.PI_CACHE_RETENTION).toBe("long");
 			expect(appended.at(-1)).toEqual([CACHE_TTL_ENTRY_TYPE, { ttl: "1h" }]);
@@ -493,6 +500,11 @@ describe("cache TTL session toggle", () => {
 				delete process.env.PI_BLACK_CACHE_TTL;
 			} else {
 				process.env.PI_BLACK_CACHE_TTL = previousBlackTtl;
+			}
+			if (previousAgentDir === undefined) {
+				delete process.env.PI_CODING_AGENT_DIR;
+			} else {
+				process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 			}
 		}
 	});

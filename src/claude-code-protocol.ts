@@ -148,11 +148,12 @@ export function resolveThinkingDisplayMode(
 	env: NodeJS.ProcessEnv = process.env,
 ): ThinkingDisplayMode {
 	const value = env.PI_BLACK_THINKING_DISPLAY?.trim().toLowerCase();
+	if (value === "omitted") return "omitted";
 	if (value === "summarized") return "summarized";
 	if (value === "preserve" || value === "off" || value === "0") {
 		return "preserve";
 	}
-	return "omitted";
+	return "summarized";
 }
 
 export function resolveScrubHarnessIdentityEnabled(
@@ -544,32 +545,31 @@ export async function transformClaudeCodePayload(
 				: cmOption === false
 					? "off"
 					: cmOption;
-	if (
-		cmMode !== "off" &&
-		isObject(transformed.thinking) &&
-		transformed.thinking.type === "adaptive" &&
-		transformed.context_management === undefined
-	) {
-		transformed.context_management =
-			cmMode === "aggressive"
-				? {
-						edits: [
-							{
-								type: "clear_thinking_20251015",
-								keep: { type: "turns", value: 2 },
-							},
-							{
-								type: "clear_tool_uses_20250919",
-								trigger: { type: "input_tokens", value: 100_000 },
-								keep: { type: "tool_uses", value: 4 },
-								clear_at_least: { type: "input_tokens", value: 20_000 },
-							},
-						],
-					}
-				: {
-						edits: [{ type: "clear_thinking_20251015", keep: "all" }],
-					};
-		ensureBeta(CONTEXT_MANAGEMENT_BETA);
+	const isAdaptiveThinking =
+		isObject(transformed.thinking) && transformed.thinking.type === "adaptive";
+	if (cmMode !== "off" && transformed.context_management === undefined) {
+		if (cmMode === "aggressive") {
+			const edits: JsonObject[] = [];
+			if (isAdaptiveThinking) {
+				edits.push({
+					type: "clear_thinking_20251015",
+					keep: { type: "thinking_turns", value: 2 },
+				});
+			}
+			edits.push({
+				type: "clear_tool_uses_20250919",
+				trigger: { type: "input_tokens", value: 100_000 },
+				keep: { type: "tool_uses", value: 4 },
+				clear_at_least: { type: "input_tokens", value: 20_000 },
+			});
+			transformed.context_management = { edits };
+			ensureBeta(CONTEXT_MANAGEMENT_BETA);
+		} else if (isAdaptiveThinking) {
+			transformed.context_management = {
+				edits: [{ type: "clear_thinking_20251015", keep: "all" }],
+			};
+			ensureBeta(CONTEXT_MANAGEMENT_BETA);
+		}
 	}
 
 	// Match Claude Code 2.1.336 betas when thinking or effort is active.

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 type JsonObject = Record<string, unknown>;
 
 const MAX_QUARANTINE_DIFF_RATIO = 0.4;
@@ -73,40 +75,66 @@ function computeLineDelta(
 	return { addedLines, changeRatio };
 }
 
-function appendSystemUpdateToMessages(
+function hashMessageWithoutCacheControl(msg: unknown): string {
+	const strip = (v: unknown): unknown => {
+		if (Array.isArray(v)) return v.map(strip);
+		if (!isObject(v)) return v;
+		const out: JsonObject = {};
+		for (const [k, val] of Object.entries(v)) {
+			if (k === "cache_control") continue;
+			out[k] = strip(val);
+		}
+		return out;
+	};
+	return createHash("sha256")
+		.update(JSON.stringify(strip(msg)) ?? "")
+		.digest("hex")
+		.slice(0, 16);
+}
+
+function appendSystemUpdateAtIndex(
 	messages: unknown[],
+	index: number,
 	updateText: string,
 ): boolean {
+	const msg = messages[index];
+	if (!isObject(msg) || msg.role !== "user") return false;
 	const tag = `<system-update>\n${updateText}\n</system-update>`;
-	// Attach to the newest user message (before any trailing empty effort marker)
-	// so the model receives the dynamic update with strong recency while keeping
-	// the entire system + earlier conversation prefix 100% cache-identical.
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const msg = messages[i];
-		if (!isObject(msg) || msg.role !== "user") continue;
-		if (typeof msg.content === "string") {
-			messages[i] = { ...msg, content: `${msg.content}\n\n${tag}` };
-			return true;
+	if (typeof msg.content === "string") {
+		messages[index] = { ...msg, content: `${msg.content}\n\n${tag}` };
+		return true;
+	}
+	if (Array.isArray(msg.content)) {
+		const nextContent = [...msg.content];
+		// Move cache_control onto the newest block if the last block carried it.
+		const last = nextContent[nextContent.length - 1];
+		if (isObject(last) && last.cache_control != null) {
+			const movedCC = last.cache_control;
+			const strippedLast = { ...last };
+			delete strippedLast.cache_control;
+			nextContent[nextContent.length - 1] = strippedLast;
+			nextContent.push({ type: "text", text: tag, cache_control: movedCC });
+		} else {
+			nextContent.push({ type: "text", text: tag });
 		}
-		if (Array.isArray(msg.content)) {
-			const nextContent = [...msg.content];
-			// Insert before any trailing block carrying cache_control if needed, or
-			// simply append and keep cache_control on the newest block.
-			const last = nextContent[nextContent.length - 1];
-			if (isObject(last) && last.cache_control != null) {
-				const movedCC = last.cache_control;
-				const strippedLast = { ...last };
-				delete strippedLast.cache_control;
-				nextContent[nextContent.length - 1] = strippedLast;
-				nextContent.push({ type: "text", text: tag, cache_control: movedCC });
-			} else {
-				nextContent.push({ type: "text", text: tag });
-			}
-			messages[i] = { ...msg, content: nextContent };
-			return true;
-		}
+		messages[index] = { ...msg, content: nextContent };
+		return true;
 	}
 	return false;
+}
+
+function findNewestUserMessageIndex(messages: unknown[]): number {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i];
+		if (
+			isObject(msg) &&
+			msg.role === "user" &&
+			(typeof msg.content === "string" || Array.isArray(msg.content))
+		) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 export interface StabilizeResult {
@@ -115,20 +143,28 @@ export interface StabilizeResult {
 	deltaLines: number;
 }
 
+interface PinnedSessionState {
+	blocks: unknown[];
+	combinedText: string;
+	lastSeenText: string;
+	injectedUpdates: Map<number, { originalHash: string; updateText: string }>;
+}
+
 /**
  * Pins Turn 1's system prompt per session and quarantines modest mid-session
  * system mutations (timestamps, git status, dynamic extension rules) into a
  * trailing `<system-update>` block inside `messages`, preventing full prompt
  * cache wipes and thinking-signature invalidation.
  *
+ * Replays previously injected `<system-update>` blocks onto their original
+ * historical user messages on subsequent turns so `messages[]` stays 100%
+ * byte-identical to Anthropic's prompt cache.
+ *
  * Intentional full system prompt replacements (>40% line change) reset the pin
  * cleanly instead of being quarantined.
  */
 export class PrefixStabilizer {
-	private readonly pinnedBySession = new Map<
-		string,
-		{ blocks: unknown[]; combinedText: string }
-	>();
+	private readonly pinnedBySession = new Map<string, PinnedSessionState>();
 
 	stabilize(
 		sessionId: string | undefined,
@@ -170,40 +206,91 @@ export class PrefixStabilizer {
 			this.pinnedBySession.set(sessionId, {
 				blocks: cloneSystemBlocks(tailBlocks),
 				combinedText,
+				lastSeenText: combinedText,
+				injectedUpdates: new Map(),
 			});
 			return { payload: input, quarantined: false, deltaLines: 0 };
 		}
 
-		if (existing.combinedText === combinedText) {
-			return { payload: input, quarantined: false, deltaLines: 0 };
+		// Prune any recorded indices beyond current message array (e.g. after compaction).
+		for (const idx of existing.injectedUpdates.keys()) {
+			if (idx >= input.messages.length) {
+				existing.injectedUpdates.delete(idx);
+			}
 		}
 
-		const { addedLines, changeRatio } = computeLineDelta(
-			existing.combinedText,
-			combinedText,
-		);
+		const { addedLines: diffFromPin, changeRatio } =
+			existing.combinedText === combinedText
+				? { addedLines: [] as string[], changeRatio: 0 }
+				: computeLineDelta(existing.combinedText, combinedText);
+
 		// Major/intentional system prompt replacement -> accept and re-pin.
 		if (changeRatio > MAX_QUARANTINE_DIFF_RATIO) {
 			this.pinnedBySession.set(sessionId, {
 				blocks: cloneSystemBlocks(tailBlocks),
 				combinedText,
+				lastSeenText: combinedText,
+				injectedUpdates: new Map(),
 			});
 			return { payload: input, quarantined: false, deltaLines: 0 };
 		}
 
 		const nextMessages = [...input.messages];
-		const nonEmptyAdded = addedLines
-			.map((line) => line.trimEnd())
-			.filter((line) => line.trim().length > 0);
+		let replayedCount = 0;
 
-		if (nonEmptyAdded.length > 0) {
-			const attached = appendSystemUpdateToMessages(
-				nextMessages,
-				nonEmptyAdded.join("\n"),
-			);
-			if (!attached) {
-				return { payload: input, quarantined: false, deltaLines: 0 };
+		// Replay prior quarantined updates onto their original historical user
+		// messages so the cached message prefix stays byte-identical on Turn N+1.
+		for (const [idx, rec] of existing.injectedUpdates.entries()) {
+			if (idx >= nextMessages.length) continue;
+			if (hashMessageWithoutCacheControl(nextMessages[idx]) !== rec.originalHash) {
+				existing.injectedUpdates.delete(idx);
+				continue;
 			}
+			if (appendSystemUpdateAtIndex(nextMessages, idx, rec.updateText)) {
+				replayedCount++;
+			}
+		}
+
+		const systemMutatedFromPin = existing.combinedText !== combinedText;
+		const systemMutatedFromLast = existing.lastSeenText !== combinedText;
+
+		if (!systemMutatedFromPin && replayedCount === 0) {
+			return { payload: input, quarantined: false, deltaLines: 0 };
+		}
+
+		let newDeltaLines = 0;
+		if (systemMutatedFromLast) {
+			const { addedLines: deltaSinceLast } = computeLineDelta(
+				existing.lastSeenText,
+				combinedText,
+			);
+			const candidateLines =
+				deltaSinceLast.length > 0 ? deltaSinceLast : diffFromPin;
+			const nonEmptyAdded = candidateLines
+				.map((line) => line.trimEnd())
+				.filter((line) => line.trim().length > 0);
+
+			if (nonEmptyAdded.length > 0) {
+				const targetIdx = findNewestUserMessageIndex(nextMessages);
+				if (targetIdx < 0) {
+					return { payload: input, quarantined: false, deltaLines: 0 };
+				}
+				const updateText = nonEmptyAdded.join("\n");
+				const originalHash = hashMessageWithoutCacheControl(
+					input.messages[targetIdx],
+				);
+				if (!existing.injectedUpdates.has(targetIdx)) {
+					if (!appendSystemUpdateAtIndex(nextMessages, targetIdx, updateText)) {
+						return { payload: input, quarantined: false, deltaLines: 0 };
+					}
+					existing.injectedUpdates.set(targetIdx, {
+						originalHash,
+						updateText,
+					});
+					newDeltaLines = nonEmptyAdded.length;
+				}
+			}
+			existing.lastSeenText = combinedText;
 		}
 
 		const restoredSystem = [...leading, ...cloneSystemBlocks(existing.blocks)];
@@ -213,9 +300,47 @@ export class PrefixStabilizer {
 				system: restoredSystem,
 				messages: nextMessages,
 			},
-			quarantined: true,
-			deltaLines: nonEmptyAdded.length,
+			quarantined: systemMutatedFromPin,
+			deltaLines: newDeltaLines,
 		};
+	}
+
+	/**
+	 * Read-only preview of the `system` array that `stabilize()` will emit on the
+	 * wire for this session. Allows `thinking-binding` (which runs in
+	 * `before_provider_request` before `onPayload`) to fingerprint the effective
+	 * wire system prompt instead of false-triggering on quarantined mutations.
+	 */
+	previewEffectiveSystem(
+		sessionId: string | undefined,
+		system: unknown,
+		env: NodeJS.ProcessEnv = process.env,
+	): unknown {
+		if (
+			!sessionId ||
+			!resolvePinSystemPrefixEnabled(env) ||
+			!Array.isArray(system)
+		) {
+			return system;
+		}
+		const existing = this.pinnedBySession.get(sessionId);
+		if (!existing) return system;
+		const tailTexts = extractTailSystemTexts(system);
+		if (tailTexts.length === 0) return system;
+		const combinedText = tailTexts.join("\n\n");
+		if (existing.combinedText === combinedText) return system;
+		const { changeRatio } = computeLineDelta(existing.combinedText, combinedText);
+		if (changeRatio > MAX_QUARANTINE_DIFF_RATIO) return system;
+		const leading: unknown[] = [];
+		for (const block of system) {
+			if (
+				isBillingBlock(block) ||
+				(isObject(block) && block.text === AGENT_SDK_SYSTEM_PROMPT)
+			) {
+				leading.push(block);
+			}
+		}
+		return [...leading, ...cloneSystemBlocks(existing.blocks)];
 	}
 
 	reset(sessionId?: string): void {

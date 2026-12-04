@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { optimizeAnthropicPayload } from "../src/cache-optimizer.ts";
 import {
+	applyPersistedMicrocompact,
 	microcompactMessages,
 	sanitizeToolResultText,
 } from "../src/microcompact.ts";
@@ -68,8 +69,9 @@ const FAKE_PNG_B64 = "A".repeat(16_000);
 function simulate(usePiBlack, { noisySystemExtension }) {
 	const stabilizer = new PrefixStabilizer();
 	const seenReads = new Map();
-	let stockMessages = [];
-	let lastCacheKey = "";
+	const persistedClears = new Map();
+	const stockMessages = [];
+	let prevPrefixHashes = new Map();
 	let lastCacheExpiresAt = 0;
 	let now = 1_000_000;
 
@@ -119,19 +121,28 @@ function simulate(usePiBlack, { noisySystemExtension }) {
 			content: [{ type: "text", text: `Turn ${turn}: continue refactoring and verify tests.`, cache_control: { type: "ephemeral" } }],
 		});
 
-		// Cold-cache microcompaction triggers when cache expired (turn 14 after 6m break if 5m TTL).
+		// Simulate Pi's ephemeral `context` hook (operates on a clone of stockMessages).
+		let turnMessages = structuredClone(stockMessages);
 		const isCold = now > lastCacheExpiresAt;
-		if (usePiBlack && isCold && turn > 1) {
-			const compacted = microcompactMessages(stockMessages, { evictColdImages: true });
-			if (compacted) {
-				stockMessages = compacted.messages;
-				// If original read was cleared, drop its dedup key so future reads stay safe.
-				if (compacted.clearedToolCallIds.includes("r2")) seenReads.delete("src/app.ts");
+		if (usePiBlack) {
+			turnMessages = applyPersistedMicrocompact(turnMessages, persistedClears).messages;
+			if (isCold && turn > 1) {
+				const compacted = microcompactMessages(turnMessages, { evictColdImages: true });
+				if (compacted) {
+					turnMessages = compacted.messages;
+					for (const entry of compacted.clearedEntries) {
+						persistedClears.set(entry.toolCallId, {
+							...(entry.tombstone ? { tombstone: entry.tombstone } : {}),
+							...(entry.evictImages ? { evictImages: true } : {}),
+						});
+					}
+					if (compacted.clearedToolCallIds.includes("r2")) seenReads.delete("src/app.ts");
+				}
 			}
 		}
 
 		// Convert to Anthropic-shaped payload.
-		const wireMessages = stockMessages.map((m, idx) => {
+		const wireMessages = turnMessages.map((m, idx) => {
 			if (m.role === "toolResult") {
 				return {
 					role: "user",
@@ -143,7 +154,7 @@ function simulate(usePiBlack, { noisySystemExtension }) {
 				};
 			}
 			const cloned = { ...m, content: Array.isArray(m.content) ? m.content.map((b) => ({ ...b })) : m.content };
-			if (idx < stockMessages.length - 1 && Array.isArray(cloned.content)) {
+			if (idx < turnMessages.length - 1 && Array.isArray(cloned.content)) {
 				for (const b of cloned.content) delete b.cache_control;
 			}
 			return cloned;
@@ -179,30 +190,79 @@ function simulate(usePiBlack, { noisySystemExtension }) {
 			if (opt.effortDowngraded) effortSavedTurns++;
 		}
 
-		// Simulate Anthropic prefix-cache evaluation on (tools + non-billing system + prior messages).
-		const prefixObj = {
-			tools: payload.tools.map(({ cache_control: _cc, ...t }) => t),
-			system: payload.system.slice(1).map(({ cache_control: _cc, ...s }) => s),
+		// Simulate Anthropic prefix-cache evaluation across tools, system, AND every message!
+		const stripCC = (v) => {
+			if (Array.isArray(v)) return v.map(stripCC);
+			if (v && typeof v === "object") {
+				const o = {};
+				for (const [k, val] of Object.entries(v)) {
+					if (k !== "cache_control") o[k] = stripCC(val);
+				}
+				return o;
+			}
+			return v;
 		};
-		const prefixKey = hash(prefixObj);
-		const totalPrompt = tok(payload.tools) + tok(payload.system) + tok(payload.messages);
-		const deltaTokens = Math.min(totalPrompt, Math.max(400, totalPrompt - observedTokens));
+		const cleanTools = payload.tools.map(stripCC);
+		const cleanSystem = payload.system.slice(1).map(stripCC);
+		const cleanMessages = payload.messages.map(stripCC);
 
-		const cacheHit = turn > 1 && prefixKey === lastCacheKey && now <= lastCacheExpiresAt;
-		if (cacheHit) {
-			const cachedRead = Math.max(0, totalPrompt - deltaTokens);
-			totalReadTokens += cachedRead;
-			if (isLongWrite) totalWrite1h += deltaTokens;
-			else totalWrite5m += deltaTokens;
+		// Compute cumulative hashes for every prefix boundary in this turn.
+		const currentHashes = new Map();
+		const toolsKey = hash({ tools: cleanTools });
+		currentHashes.set(toolsKey, tok(cleanTools));
+		const sysKey = hash({ tools: cleanTools, system: cleanSystem });
+		currentHashes.set(sysKey, tok(cleanTools) + tok(cleanSystem));
+		let accMsgs = [];
+		let accMsgToks = 0;
+		for (let i = 0; i < cleanMessages.length; i++) {
+			accMsgs.push(cleanMessages[i]);
+			accMsgToks += tok(cleanMessages[i]);
+			const mKey = hash({ tools: cleanTools, system: cleanSystem, messages: accMsgs });
+			currentHashes.set(mKey, tok(cleanTools) + tok(cleanSystem) + accMsgToks);
+		}
+
+		const totalPrompt = tok(cleanTools) + tok(cleanSystem) + accMsgToks;
+		let matchedTokens = 0;
+		if (turn > 1 && now <= lastCacheExpiresAt) {
+			for (const [k, tokens] of prevPrefixHashes.entries()) {
+				if (currentHashes.has(k) && tokens > matchedTokens) {
+					matchedTokens = tokens;
+				}
+			}
+		}
+
+		const writeTokens = Math.max(0, totalPrompt - matchedTokens);
+		if (matchedTokens > 0) {
+			totalReadTokens += matchedTokens;
+			if (isLongWrite) totalWrite1h += writeTokens;
+			else totalWrite5m += writeTokens;
+			if (matchedTokens <= tok(cleanTools) + tok(cleanSystem) && turn > 2) {
+				// Message prefix missed completely even though cache was warm!
+				driftMisses++;
+			}
 		} else {
-			if (turn > 1 && prefixKey !== lastCacheKey) driftMisses++;
+			if (turn > 1 && now <= lastCacheExpiresAt) driftMisses++;
 			if (isLongWrite) totalWrite1h += totalPrompt;
 			else totalWrite5m += totalPrompt;
 		}
 
 		totalUncachedInput += 50;
 		observedTokens = totalPrompt;
-		lastCacheKey = prefixKey;
+		// Record only hashes at actual cache_control breakpoints for next turn lookup.
+		prevPrefixHashes = new Map();
+		if (payload.tools.some((t) => t.cache_control)) prevPrefixHashes.set(toolsKey, tok(cleanTools));
+		if (payload.system.some((s) => s.cache_control)) prevPrefixHashes.set(sysKey, tok(cleanTools) + tok(cleanSystem));
+		accMsgs = [];
+		accMsgToks = 0;
+		for (let i = 0; i < payload.messages.length; i++) {
+			accMsgs.push(cleanMessages[i]);
+			accMsgToks += tok(cleanMessages[i]);
+			const hasCC = Array.isArray(payload.messages[i].content) && payload.messages[i].content.some((b) => b.cache_control);
+			if (hasCC) {
+				const mKey = hash({ tools: cleanTools, system: cleanSystem, messages: accMsgs });
+				prevPrefixHashes.set(mKey, tok(cleanTools) + tok(cleanSystem) + accMsgToks);
+			}
+		}
 		lastCacheExpiresAt = now + msgTtlMs;
 	}
 

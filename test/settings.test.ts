@@ -132,8 +132,8 @@ describe("pi-black persistent settings and /pi-black settings command", () => {
 						return options.find((o) => o.startsWith("thinkingDisplay:"));
 					}
 					if (step === 3) {
-						// Choose `summarized` in sub-picker
-						return options.find((o) => o === "summarized");
+						// Choose `omitted` in sub-picker (default is `summarized`)
+						return options.find((o) => o === "omitted");
 					}
 					if (step === 4) {
 						// Pick number `autoTtlThreshold`
@@ -148,11 +148,11 @@ describe("pi-black persistent settings and /pi-black settings command", () => {
 			await runInteractiveSettingsMenu(ui, configPath, env);
 			expect(readSavedSettings(configPath)).toEqual({
 				microcompact: false,
-				thinkingDisplay: "summarized",
+				thinkingDisplay: "omitted",
 				autoTtlThreshold: 40_000,
 			});
 			expect(env.PI_BLACK_MICROCOMPACT).toBe("0");
-			expect(env.PI_BLACK_THINKING_DISPLAY).toBe("summarized");
+			expect(env.PI_BLACK_THINKING_DISPLAY).toBe("omitted");
 			expect(env.PI_BLACK_AUTO_TTL_THRESHOLD).toBe("40000");
 			expect(notify).toHaveBeenCalledWith(
 				expect.stringContaining("Pi Black settings updated"),

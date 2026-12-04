@@ -11,10 +11,41 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { resolveContextManagementMode } from "./claude-code-protocol.ts";
 import {
 	type PiBlackTelemetry,
 	readWarmthState,
 } from "./telemetry.ts";
+
+export const DEFAULT_WARM_BREAKEVEN_MIN_TOKENS = 40_000;
+
+export function resolveWarmMicrocompactEnabled(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	const raw = env.PI_BLACK_WARM_MICROCOMPACT?.trim().toLowerCase();
+	if (!raw) return false;
+	return (
+		raw === "1" ||
+		raw === "true" ||
+		raw === "yes" ||
+		raw === "on" ||
+		raw === "breakeven" ||
+		raw === "break-even"
+	);
+}
+
+export function resolveWarmMinReclaimTokens(
+	env: NodeJS.ProcessEnv = process.env,
+): number {
+	const raw = env.PI_BLACK_WARM_MIN_RECLAIM_TOKENS?.trim();
+	if (raw) {
+		const parsed = Number(raw);
+		if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+	}
+	return DEFAULT_WARM_BREAKEVEN_MIN_TOKENS;
+}
+
+export const MICROCOMPACT_ENTRY_TYPE = "pi-black:microcompact";
 
 export const DEFAULT_KEEP_RECENT_TOOL_RESULTS = 4;
 export const DEFAULT_MICROCOMPACT_MIN_CHARS = 800;
@@ -330,11 +361,108 @@ export interface MicrocompactOptions {
 	keepRecentImages?: number;
 }
 
+export interface MicrocompactClearedEntry {
+	toolCallId: string;
+	tombstone?: string;
+	evictImages?: boolean;
+}
+
+export interface PersistedMicrocompactState {
+	version: 1;
+	cleared: Record<string, { tombstone?: string; evictImages?: boolean }>;
+}
+
+export function readMicrocompactState(
+	branch: readonly unknown[],
+): Map<string, { tombstone?: string; evictImages?: boolean }> {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (
+			!isRecord(entry) ||
+			entry.type !== "custom" ||
+			entry.customType !== MICROCOMPACT_ENTRY_TYPE ||
+			!isRecord(entry.data) ||
+			entry.data.version !== 1 ||
+			!isRecord(entry.data.cleared)
+		) {
+			continue;
+		}
+		const map = new Map<string, { tombstone?: string; evictImages?: boolean }>();
+		for (const [id, rec] of Object.entries(entry.data.cleared)) {
+			if (!isRecord(rec)) continue;
+			const tombstone =
+				typeof rec.tombstone === "string" ? rec.tombstone : undefined;
+			const evictImages = rec.evictImages === true ? true : undefined;
+			if (tombstone || evictImages) {
+				map.set(id, {
+					...(tombstone ? { tombstone } : {}),
+					...(evictImages ? { evictImages } : {}),
+				});
+			}
+		}
+		return map;
+	}
+	return new Map();
+}
+
+/**
+ * Re-applies previously persisted microcompaction tombstones/image evictions
+ * deterministically on every `context` call. Because Pi's `context` hook is
+ * ephemeral (operates on a per-request clone), replaying prior clears ensures
+ * Turn N+1 stays byte-identical to the tombstoned prefix cached on Turn N.
+ */
+export function applyPersistedMicrocompact<T extends AgentMessageLike>(
+	messages: readonly T[],
+	cleared: ReadonlyMap<string, { tombstone?: string; evictImages?: boolean }>,
+): { messages: T[]; applied: number } {
+	if (cleared.size === 0) return { messages: [...messages], applied: 0 };
+	let applied = 0;
+	const next = messages.map((msg) => {
+		if (msg.role !== "toolResult" || typeof msg.toolCallId !== "string") {
+			return msg;
+		}
+		const rec = cleared.get(msg.toolCallId);
+		if (!rec) return msg;
+
+		if (rec.evictImages && Array.isArray(msg.content) && hasImageBlock(msg.content)) {
+			let touched = false;
+			const nextContent = (msg.content as ContentBlockLike[]).map((block) => {
+				if (isRecord(block) && block.type === "image") {
+					touched = true;
+					const bytes = estimateImageBytes(block);
+					const mime = imageMimeType(block);
+					const kb = Math.max(1, Math.round(bytes / 1024));
+					return {
+						type: "text",
+						text: `[Earlier tool image omitted after cache expiry: ${mime}, ~${kb} KB. Re-capture if needed.]`,
+					};
+				}
+				return block;
+			});
+			if (touched) {
+				applied++;
+				return { ...msg, content: nextContent };
+			}
+		}
+
+		if (rec.tombstone && !alreadyCleared(msg.content)) {
+			applied++;
+			if (typeof msg.content === "string") {
+				return { ...msg, content: rec.tombstone };
+			}
+			return { ...msg, content: [{ type: "text", text: rec.tombstone }] };
+		}
+		return msg;
+	});
+	return { messages: next, applied };
+}
+
 export interface MicrocompactResult<T> {
 	messages: T[];
 	clearedCount: number;
 	supersededCount: number;
 	clearedToolCallIds: string[];
+	clearedEntries: MicrocompactClearedEntry[];
 	imagesEvicted: number;
 	imageBytesSaved: number;
 	charsSaved: number;
@@ -434,6 +562,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	let clearedCount = 0;
 	let supersededCount = 0;
 	const clearedToolCallIds: string[] = [];
+	const clearedEntries: MicrocompactClearedEntry[] = [];
 	let imagesEvicted = 0;
 	let imageBytesSaved = 0;
 	let charsSaved = 0;
@@ -467,6 +596,10 @@ export function microcompactMessages<T extends AgentMessageLike>(
 			if (msgImagesEvicted > 0) {
 				if (typeof msg.toolCallId === "string") {
 					clearedToolCallIds.push(msg.toolCallId);
+					clearedEntries.push({
+						toolCallId: msg.toolCallId,
+						evictImages: true,
+					});
 				}
 				return { ...msg, content: nextContent };
 			}
@@ -510,6 +643,10 @@ export function microcompactMessages<T extends AgentMessageLike>(
 		if (isSupersededRead) supersededCount++;
 		if (typeof msg.toolCallId === "string") {
 			clearedToolCallIds.push(msg.toolCallId);
+			clearedEntries.push({
+				toolCallId: msg.toolCallId,
+				tombstone,
+			});
 		}
 		charsSaved += chars - tombstone.length;
 
@@ -528,6 +665,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 		clearedCount,
 		supersededCount,
 		clearedToolCallIds,
+		clearedEntries,
 		imagesEvicted,
 		imageBytesSaved,
 		charsSaved,
@@ -581,14 +719,22 @@ export function registerMicrocompact(
 	const pendingReads = new Map<string, { key: string; path: string }>();
 	// Active byte-exact reads currently live in context per session.
 	const activeReadsBySession = new Map<string, Map<string, ActiveReadRecord>>();
+	// Persisted tombstones/evictions per session so ephemeral `context` hooks
+	// stay byte-identical across subsequent turns without causing cache misses.
+	const clearedBySession = new Map<
+		string,
+		Map<string, { tombstone?: string; evictImages?: boolean }>
+	>();
 
 	const resetSession = (sessionId?: string) => {
 		if (sessionId) {
 			seenSessions.delete(sessionId);
 			activeReadsBySession.delete(sessionId);
+			clearedBySession.delete(sessionId);
 		} else {
 			seenSessions.clear();
 			activeReadsBySession.clear();
+			clearedBySession.clear();
 		}
 		pendingReads.clear();
 	};
@@ -672,10 +818,13 @@ export function registerMicrocompact(
 		}
 
 		// 1. Byte-exact duplicate `read` short-circuiting (zero stale-data risk).
+		// Skip when server-side `clear_tool_uses_20250919` (`aggressive`) is active
+		// because the server may have already cleared the earlier read.
 		if (
 			isRead &&
 			!toolEvent.isError &&
 			resolveDedupReadsEnabled(env) &&
+			resolveContextManagementMode(env) !== "aggressive" &&
 			Array.isArray(toolEvent.content) &&
 			toolEvent.content.every(
 				(b) => isRecord(b) && b.type === "text" && typeof b.text === "string",
@@ -787,13 +936,25 @@ export function registerMicrocompact(
 		if (ctx.model?.api !== "anthropic-messages") return;
 
 		const sessionId = ctx.sessionManager.getSessionId();
-		const messages = event.messages as unknown as AgentMessageLike[];
+		const rawMessages = event.messages as unknown as AgentMessageLike[];
 		const branch =
 			typeof ctx.sessionManager.getBranch === "function"
 				? ctx.sessionManager.getBranch()
 				: [];
-		const persistedWarmth = readWarmthState(branch);
 
+		// Hydrate persisted tombstones from session branch if not yet in memory.
+		let sessionCleared = clearedBySession.get(sessionId);
+		if (!sessionCleared) {
+			sessionCleared = readMicrocompactState(branch);
+			clearedBySession.set(sessionId, sessionCleared);
+		}
+
+		// Always replay previously cleared tombstones first so Turn N+1 stays
+		// byte-identical to the compacted prefix cached on Turn N.
+		const replayed = applyPersistedMicrocompact(rawMessages, sessionCleared);
+		const messages = replayed.messages;
+
+		const persistedWarmth = readWarmthState(branch);
 		const snap = telemetry?.snapshot();
 		const effectiveLastAt =
 			snap?.lastResponseAt !== undefined &&
@@ -809,7 +970,7 @@ export function registerMicrocompact(
 		seenSessions.add(sessionId);
 
 		// If we have a warmth timestamp (in-memory or persisted across /reload & pi -c),
-		// trust it strictly: NEVER microcompact while the cache is still warm!
+		// trust it strictly: NEVER trigger new microcompaction while cache is warm!
 		const cacheExpired =
 			effectiveLastAt !== undefined
 				? nowFn() - effectiveLastAt > effectiveTtlMs
@@ -819,14 +980,54 @@ export function registerMicrocompact(
 			isFirstSighting &&
 			messages.length >= RESUME_MIN_MESSAGES;
 
-		const shouldRun = forceNext || cacheExpired || legacyResumeCold;
-		if (!shouldRun) return;
+		const allowWarmBreakeven = resolveWarmMicrocompactEnabled(env);
+		const shouldRun =
+			forceNext || cacheExpired || legacyResumeCold || allowWarmBreakeven;
+		if (!shouldRun) {
+			return replayed.applied > 0
+				? { messages: messages as typeof event.messages }
+				: undefined;
+		}
+		const wasForcedOrCold = forceNext || cacheExpired || legacyResumeCold;
 		forceNext = false;
 
 		const result = microcompactMessages(messages, {
 			evictColdImages: resolveColdImageEvictionEnabled(env),
 		});
-		if (!result) return;
+		if (!result) {
+			return replayed.applied > 0
+				? { messages: messages as typeof event.messages }
+				: undefined;
+		}
+		// In warm breakeven mode, only trigger a warm cache write when reclaimed
+		// tokens exceed the break-even threshold (default 40k tokens).
+		if (
+			!wasForcedOrCold &&
+			allowWarmBreakeven &&
+			result.estimatedTokensSaved < resolveWarmMinReclaimTokens(env)
+		) {
+			return replayed.applied > 0
+				? { messages: messages as typeof event.messages }
+				: undefined;
+		}
+		for (const entry of result.clearedEntries) {
+			const prev = sessionCleared.get(entry.toolCallId) ?? {};
+			sessionCleared.set(entry.toolCallId, {
+				...prev,
+				...(entry.tombstone ? { tombstone: entry.tombstone } : {}),
+				...(entry.evictImages ? { evictImages: true } : {}),
+			});
+		}
+		if (
+			result.clearedEntries.length > 0 &&
+			typeof pi.appendEntry === "function"
+		) {
+			const persisted: PersistedMicrocompactState = {
+				version: 1,
+				cleared: Object.fromEntries(sessionCleared.entries()),
+			};
+			pi.appendEntry(MICROCOMPACT_ENTRY_TYPE, persisted);
+		}
 		forgetClearedToolCallIds(sessionId, result.clearedToolCallIds);
 		if (result.clearedCount > 0) {
 			telemetry?.recordMicrocompact(

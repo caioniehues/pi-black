@@ -100,7 +100,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 
 	if (typeof pi.on === "function") {
 		registerAnthropicPrefixCacheCompaction(pi);
-		registerThinkingBinding(pi, telemetry);
+		registerThinkingBinding(pi, telemetry, process.env, stabilizer);
 		registerCacheTtl(pi);
 		microcompactController = registerMicrocompact(pi, telemetry);
 

@@ -32,14 +32,14 @@ export interface PrefixCacheConfig {
 }
 
 export const DEFAULT_PREFIX_CACHE_CONFIG: PrefixCacheConfig = {
-	enabled: false,
+	enabled: true,
 	maxSummaryTokens: 16_000,
 	minSummaryTokens: 4_000,
 	promptOverheadTokens: 3_000,
 	warmup: true,
 	notify: true,
 	persist: true,
-	background: false,
+	background: true,
 	backgroundAt: 0.7,
 	statusBar: true,
 };

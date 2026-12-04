@@ -208,7 +208,7 @@ describe("prefix-cache breakpoint guard, drift detector, and telemetry", () => {
 		);
 		expect(transformed.thinking).toEqual({
 			type: "adaptive",
-			display: "omitted",
+			display: "summarized",
 		});
 		expect(transformed.context_management).toEqual({
 			edits: [{ type: "clear_thinking_20251015", keep: "all" }],
@@ -228,8 +228,12 @@ describe("prefix-cache breakpoint guard, drift detector, and telemetry", () => {
 			{ contextManagement: "aggressive" },
 		);
 		expect(
-			(aggressive.context_management as { edits: Array<{ type: string }> })
+			(aggressive.context_management as { edits: Array<{ type: string; keep?: unknown }> })
 				.edits.map((e) => e.type),
 		).toEqual(["clear_thinking_20251015", "clear_tool_uses_20250919"]);
+		expect(
+			(aggressive.context_management as { edits: Array<{ keep?: unknown }> })
+				.edits[0].keep,
+		).toEqual({ type: "thinking_turns", value: 2 });
 	});
 });

@@ -45,7 +45,7 @@ export function resolveCacheTtlMode(
 	const piRetention = env.PI_CACHE_RETENTION?.trim().toLowerCase();
 	if (piRetention === "long") return "1h";
 	if (piRetention === "short") return "5m";
-	return "auto";
+	return "5m";
 }
 
 export function resolveAutoTtlThreshold(
@@ -190,8 +190,12 @@ export function canonicalizeTools(payload: JsonObject): boolean {
  * text across the two blocks so editing AGENTS.md or switching worktrees still
  * hits cache on tools + static system prompt. Idempotent.
  */
-export function splitStaticDynamicSystem(payload: JsonObject): boolean {
+export function splitStaticDynamicSystem(
+	payload: JsonObject,
+	options?: { cacheStaticBlock?: boolean },
+): boolean {
 	if (!Array.isArray(payload.system)) return false;
+	const cacheStaticBlock = options?.cacheStaticBlock ?? true;
 	let didSplit = false;
 	const nextSystem: unknown[] = [];
 
@@ -213,7 +217,7 @@ export function splitStaticDynamicSystem(payload: JsonObject): boolean {
 					nextSystem.push({
 						type: "text",
 						text: staticPart,
-						...(cc != null ? { cache_control: cc } : {}),
+						...(cacheStaticBlock && cc != null ? { cache_control: cc } : {}),
 					});
 					nextSystem.push({
 						type: "text",
@@ -530,10 +534,19 @@ export function optimizeAnthropicPayload(
 		};
 	}
 
+	const shouldAnchor =
+		opts.anchorBreakpoint ?? resolveAnchorBreakpointEnabled(env);
+	const willPlaceAnchor =
+		shouldAnchor &&
+		Array.isArray(payload.messages) &&
+		payload.messages.length >= MIN_MESSAGES_FOR_ANCHOR;
+
 	const shouldSplitSystem =
 		opts.splitSystem ?? resolveSystemSplitEnabled(env);
 	if (shouldSplitSystem) {
-		splitStaticDynamicSystem(payload);
+		// Reserve a breakpoint slot for the quantized conversation anchor once
+		// messages are long enough so enforceCacheControlBudget(4) doesn't strip it.
+		splitStaticDynamicSystem(payload, { cacheStaticBlock: !willPlaceAnchor });
 	}
 
 	const ttlMode = opts.ttlMode ?? resolveCacheTtlMode(env);
@@ -600,8 +613,6 @@ export function optimizeAnthropicPayload(
 	}
 
 	// Place quantized conversation anchor when conversation is long enough.
-	const shouldAnchor =
-		opts.anchorBreakpoint ?? resolveAnchorBreakpointEnabled(env);
 	if (shouldAnchor) {
 		applyQuantizedMessageAnchor(payload, messageCC);
 	}

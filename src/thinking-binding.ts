@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { canonicalizeTools } from "./cache-optimizer.ts";
+import type { PrefixStabilizer } from "./prefix-stabilizer.ts";
 import type { PiBlackTelemetry } from "./telemetry.ts";
 
 export const BINDING_ENTRY_TYPE = "pi-black:thinking-binding";
@@ -122,11 +124,36 @@ function normalizeSystemForFingerprint(system: unknown): unknown {
 	return [{ ...first, text: maskedText }, ...system.slice(1)];
 }
 
+function stripCacheControlRecursive(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(stripCacheControlRecursive);
+	if (!isRecord(value)) return value;
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(value)) {
+		if (k === "cache_control") continue;
+		out[k] = stripCacheControlRecursive(v);
+	}
+	return out;
+}
+
+function normalizeToolsForFingerprint(tools: unknown): unknown {
+	if (!Array.isArray(tools) || tools.length === 0) return tools;
+	const clone: Record<string, unknown> = {
+		tools: tools.map((t) => (isRecord(t) ? { ...t } : t)),
+	};
+	canonicalizeTools(clone);
+	return stripCacheControlRecursive(clone.tools);
+}
+
 /** Anthropic binds each thinking signature to the system prompt and tool set that produced it. */
 export function fingerprintPrefix(payload: AnthropicPayload): string {
 	return createHash("sha256")
-		.update(JSON.stringify(normalizeSystemForFingerprint(payload.system) ?? null))
-		.update(JSON.stringify(payload.tools ?? null))
+		.update(
+			JSON.stringify(
+				stripCacheControlRecursive(normalizeSystemForFingerprint(payload.system)) ??
+					null,
+			),
+		)
+		.update(JSON.stringify(normalizeToolsForFingerprint(payload.tools) ?? null))
 		.digest("hex");
 }
 
@@ -233,6 +260,7 @@ export function registerThinkingBinding(
 	pi: ExtensionAPI,
 	telemetry?: PiBlackTelemetry,
 	env: NodeJS.ProcessEnv = process.env,
+	stabilizer?: PrefixStabilizer,
 ): void {
 	let newestAssistant: number | undefined;
 	let fingerprint: string | undefined;
@@ -263,7 +291,11 @@ export function registerThinkingBinding(
 		if (ctx.model?.api !== "anthropic-messages") return;
 		const payload = parseAnthropicPayload(event.payload);
 		if (!payload) return;
-		fingerprint = fingerprintPrefix(payload);
+		const sessionId = ctx.sessionManager.getSessionId?.();
+		const effectiveSystem = stabilizer
+			? stabilizer.previewEffectiveSystem(sessionId, payload.system, env)
+			: payload.system;
+		fingerprint = fingerprintPrefix({ ...payload, system: effectiveSystem });
 		const previous = readBindingState(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);

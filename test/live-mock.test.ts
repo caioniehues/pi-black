@@ -261,14 +261,14 @@ describe("Live-mock end-to-end Anthropic OAuth wire compatibility", () => {
 		expect(system[1]).toEqual({
 			type: "text",
 			text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
-			cache_control: { type: "ephemeral", ttl: "1h" },
+			cache_control: { type: "ephemeral" },
 		});
 		expect(system[2]).toMatchObject({
 			type: "text",
 			text: "Pi custom system prompt",
-			cache_control: { type: "ephemeral", ttl: "1h" },
+			cache_control: { type: "ephemeral" },
 		});
-		expect(String(req.headers["anthropic-beta"])).toContain(
+		expect(String(req.headers["anthropic-beta"])).not.toContain(
 			"extended-cache-ttl-2025-04-11",
 		);
 		expect(req.json.metadata).toEqual({

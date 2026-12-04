@@ -35,7 +35,7 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		envVar: "PI_BLACK_CACHE_TTL",
 		type: "enum",
 		options: ["auto", "5m", "1h"],
-		defaultValue: "auto",
+		defaultValue: "5m",
 		description: "Prompt-cache TTL strategy (auto = 1h prefix, 5m->1h messages)",
 	},
 	{
@@ -43,7 +43,7 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		envVar: "PI_BLACK_THINKING_DISPLAY",
 		type: "enum",
 		options: ["omitted", "summarized", "preserve"],
-		defaultValue: "omitted",
+		defaultValue: "summarized",
 		description: "Adaptive thinking display (omitted = faster TTFT, summarized = visible)",
 	},
 	{
@@ -121,6 +121,13 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		description: "Clear stale/superseded tool results when cache is cold",
 	},
 	{
+		key: "warmMicrocompact",
+		envVar: "PI_BLACK_WARM_MICROCOMPACT",
+		type: "boolean",
+		defaultValue: false,
+		description: "Prune stale tool outputs even while cache is warm once >=40k tokens are reclaimable",
+	},
+	{
 		key: "dedupReads",
 		envVar: "PI_BLACK_DEDUP_READS",
 		type: "boolean",
@@ -182,14 +189,14 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		key: "prefixCacheCompaction",
 		envVar: "PI_BLACK_PREFIX_CACHE_COMPACTION",
 		type: "boolean",
-		defaultValue: false,
+		defaultValue: true,
 		description: "Enable built-in Anthropic prefix-cache compaction (off if using standalone)",
 	},
 	{
 		key: "prefixCacheBackground",
 		envVar: "PI_BLACK_PREFIX_CACHE_BACKGROUND",
 		type: "boolean",
-		defaultValue: false,
+		defaultValue: true,
 		description: "Pre-summarize in background before compaction (requires prefixCacheCompaction)",
 	},
 	{
