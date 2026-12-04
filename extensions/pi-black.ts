@@ -15,6 +15,7 @@ import {
 	resolveClaudeCodeEntrypoint,
 	resolveClaudeCodeVersion,
 	resolveContextManagementMode,
+	sharedCompactionStore,
 } from "../src/claude-code-protocol.ts";
 import {
 	isSupportedPiVersion,
@@ -29,7 +30,11 @@ import {
 	loadPrefixCacheConfig,
 	registerAnthropicPrefixCacheCompaction,
 } from "../src/prefix-cache.ts";
-import { PrefixStabilizer } from "../src/prefix-stabilizer.ts";
+import {
+	PREFIX_STABILIZER_ENTRY_TYPE,
+	PrefixStabilizer,
+	readPrefixStabilizerState,
+} from "../src/prefix-stabilizer.ts";
 import {
 	applySavedSettingsToEnv,
 	formatSettingsSummary,
@@ -58,6 +63,21 @@ import {
 const TELEMETRY_STATUS_KEY = "pi-black-telemetry";
 const CACHE_WARM_SUPPRESS_REMAINING_MS = 10 * 60 * 1000;
 const CACHE_WARM_QUOTA_STOP_THRESHOLD = 0.85;
+const DEFAULT_MAX_IDLE_WARM_PINGS = 3;
+
+function resolveMaxIdleWarmPings(
+	env: NodeJS.ProcessEnv = process.env,
+): number {
+	const raw = env.PI_BLACK_MAX_IDLE_WARM_PINGS?.trim().toLowerCase();
+	if (!raw) return DEFAULT_MAX_IDLE_WARM_PINGS;
+	if (raw === "0" || raw === "off" || raw === "false" || raw === "none") {
+		return 0;
+	}
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed >= 0
+		? Math.floor(parsed)
+		: DEFAULT_MAX_IDLE_WARM_PINGS;
+}
 
 function isFlagEnabled(
 	value: string | undefined,
@@ -97,6 +117,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 	);
 
 	let microcompactController: ReturnType<typeof registerMicrocompact> | undefined;
+	let consecutiveIdleWarmPings = 0;
 
 	if (typeof pi.on === "function") {
 		registerAnthropicPrefixCacheCompaction(pi);
@@ -108,6 +129,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 		// 1) Stop redundant 5m pings when our hybrid auto/1h TTL already keeps the
 		//    conversation warm for >10 more minutes.
 		// 2) Stop speculative idle warming when 5h quota utilization is >= 85%.
+		// 3) Cap consecutive unattended warm pings when user is AFK.
 		pi.on("cache_warming_decision", (event) => {
 			if (event.action !== "warm") return;
 			const snap = telemetry.snapshot();
@@ -125,7 +147,21 @@ export default function piBlack(pi: ExtensionAPI): void {
 					return { action: "stop" as const };
 				}
 			}
+			const maxIdlePings = resolveMaxIdleWarmPings();
+			if (maxIdlePings > 0 && consecutiveIdleWarmPings >= maxIdlePings) {
+				telemetry.recordCacheWarmSuppressed();
+				return { action: "stop" as const };
+			}
+			consecutiveIdleWarmPings++;
 			return undefined;
+		});
+
+		pi.on("turn_start", () => {
+			consecutiveIdleWarmPings = 0;
+		});
+
+		pi.on("agent_start", () => {
+			consecutiveIdleWarmPings = 0;
 		});
 
 		pi.on("mcp_servers_change", () => {
@@ -133,6 +169,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 		});
 
 		pi.on("session_start", (_event, ctx) => {
+			consecutiveIdleWarmPings = 0;
 			const sessionId = ctx.sessionManager.getSessionId();
 			telemetry.setSessionHeadless(sessionId, !ctx.hasUI);
 			const branch =
@@ -140,15 +177,30 @@ export default function piBlack(pi: ExtensionAPI): void {
 					? ctx.sessionManager.getBranch()
 					: [];
 			telemetry.restoreWarmth(sessionId, readWarmthState(branch));
+			stabilizer.restoreState(sessionId, readPrefixStabilizerState(branch));
 		});
 
 		pi.on("session_compact", (_event, ctx) => {
 			telemetry.recordCompaction();
-			stabilizer.reset(ctx.sessionManager.getSessionId());
+			const sid = ctx.sessionManager.getSessionId();
+			stabilizer.reset(sid);
+			sharedCompactionStore.reset(sid);
 		});
 
 		pi.on("session_tree", (_event, ctx) => {
-			stabilizer.reset(ctx.sessionManager.getSessionId());
+			consecutiveIdleWarmPings = 0;
+			const sessionId = ctx.sessionManager.getSessionId();
+			sharedCompactionStore.reset(sessionId);
+			const branch =
+				typeof ctx.sessionManager.getBranch === "function"
+					? ctx.sessionManager.getBranch()
+					: [];
+			const restored = readPrefixStabilizerState(branch);
+			if (restored) {
+				stabilizer.restoreState(sessionId, restored);
+			} else {
+				stabilizer.reset(sessionId);
+			}
 		});
 
 		pi.on("turn_end", (event, ctx) => {
@@ -170,11 +222,15 @@ export default function piBlack(pi: ExtensionAPI): void {
 				? telemetry.recordUsage(message.usage, Date.now(), sessionId)
 				: undefined;
 
-			// Persist warmth stamp into the session branch so /reload and quick
-			// `pi -c` resumes know whether Anthropic's cache is still warm.
+			// Persist warmth stamp and prefix-stabilizer state into the session branch
+			// so /reload, /tree, /fork, and quick `pi -c` resumes stay cache-aligned.
 			if (sessionId && typeof pi.appendEntry === "function") {
 				const warmth = telemetry.buildWarmthState(sessionId);
 				if (warmth) pi.appendEntry(WARMTH_ENTRY_TYPE, warmth);
+				const dirtyStabilizer = stabilizer.consumeDirtyState(sessionId);
+				if (dirtyStabilizer) {
+					pi.appendEntry(PREFIX_STABILIZER_ENTRY_TYPE, dirtyStabilizer);
+				}
 			}
 
 			// Persist anonymous aggregate counters to cross-session stats ledger.

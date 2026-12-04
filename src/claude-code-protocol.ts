@@ -12,6 +12,10 @@ import {
 	EXTENDED_CACHE_TTL_BETA,
 	optimizeAnthropicPayload,
 } from "./cache-optimizer.ts";
+import {
+	FilesApiImageOffloader,
+	resolveFilesApiImagesEnabled,
+} from "./files-api.ts";
 import type { PrefixStabilizer } from "./prefix-stabilizer.ts";
 import {
 	enforceCacheControlBudget,
@@ -48,10 +52,13 @@ const STOCK_HARNESS_IDENTITIES = [
 	"You are a coding assistant running inside shuvpi, a coding agent harness.",
 ] as const;
 export const CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27";
+export const COMPACT_BETA = "compact-2026-01-12";
 export const THINKING_TOKEN_COUNT_BETA = "thinking-token-count-2026-05-13";
 export const EFFORT_BETA = "effort-2025-11-24";
 export { EXTENDED_CACHE_TTL_BETA };
-export type ContextManagementMode = "cc" | "aggressive" | "off";
+export type ContextManagementMode = "cc" | "aggressive" | "compact" | "off";
+export const DEFAULT_SERVER_COMPACT_TRIGGER = 150_000;
+export const MIN_SERVER_COMPACT_TRIGGER = 50_000;
 export type ThinkingDisplayMode = "omitted" | "summarized" | "preserve";
 export const CLAUDE_CODE_TOOLS = [
 	"Read",
@@ -135,7 +142,20 @@ export function resolveContextManagementMode(
 		return "off";
 	}
 	if (value === "aggressive") return "aggressive";
+	if (value === "compact") return "compact";
 	return "cc";
+}
+
+export function resolveServerCompactTrigger(
+	env: NodeJS.ProcessEnv = process.env,
+): number {
+	const raw = env.PI_BLACK_SERVER_COMPACT_TRIGGER?.trim();
+	if (!raw) return DEFAULT_SERVER_COMPACT_TRIGGER;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed) || parsed <= 0) {
+		return DEFAULT_SERVER_COMPACT_TRIGGER;
+	}
+	return Math.max(MIN_SERVER_COMPACT_TRIGGER, Math.floor(parsed));
 }
 
 export function resolveContextManagementEnabled(
@@ -564,11 +584,37 @@ export async function transformClaudeCodePayload(
 			});
 			transformed.context_management = { edits };
 			ensureBeta(CONTEXT_MANAGEMENT_BETA);
+		} else if (cmMode === "compact") {
+			const edits: JsonObject[] = [];
+			if (isAdaptiveThinking) {
+				edits.push({ type: "clear_thinking_20251015", keep: "all" });
+				ensureBeta(CONTEXT_MANAGEMENT_BETA);
+			}
+			edits.push({
+				type: "compact_20260112",
+				trigger: {
+					type: "input_tokens",
+					value: resolveServerCompactTrigger(),
+				},
+			});
+			transformed.context_management = { edits };
+			ensureBeta(COMPACT_BETA);
 		} else if (isAdaptiveThinking) {
 			transformed.context_management = {
 				edits: [{ type: "clear_thinking_20251015", keep: "all" }],
 			};
 			ensureBeta(CONTEXT_MANAGEMENT_BETA);
+		}
+	}
+
+	if (Array.isArray(transformed.messages) && sessionId) {
+		const withCompaction = sharedCompactionStore.injectCompactionBlocks(
+			sessionId,
+			transformed.messages,
+		);
+		if (withCompaction !== transformed.messages) {
+			transformed.messages = withCompaction;
+			ensureBeta(COMPACT_BETA);
 		}
 	}
 
@@ -970,10 +1016,192 @@ export function wrapSseResponseWithIdleTimeout(
 	});
 }
 
+interface CapturedCompactionRecord {
+	compactionContent: string;
+	assistantTextKey: string;
+}
+
+function assistantTextFingerprint(content: unknown): string {
+	if (typeof content === "string") return content.trim().slice(0, 160);
+	if (!Array.isArray(content)) return "";
+	const texts: string[] = [];
+	for (const block of content) {
+		if (isObject(block) && block.type === "text" && typeof block.text === "string") {
+			texts.push(block.text);
+		}
+	}
+	return texts.join("\n").trim().slice(0, 160);
+}
+
+/**
+ * Captures Anthropic server-side `compaction` content blocks from SSE streams
+ * (which `@earendil-works/pi-ai` currently ignores) and replays them onto the
+ * matching assistant message on subsequent turns so Anthropic's server drops
+ * pre-compaction history instead of re-compacting every turn.
+ */
+export class ServerCompactionStore {
+	private readonly recordsBySession = new Map<
+		string,
+		CapturedCompactionRecord[]
+	>();
+
+	record(
+		sessionId: string,
+		compactionContent: string,
+		assistantTextKey: string,
+	): void {
+		if (!sessionId || !compactionContent) return;
+		const list = this.recordsBySession.get(sessionId) ?? [];
+		if (!list.some((r) => r.compactionContent === compactionContent)) {
+			list.push({ compactionContent, assistantTextKey });
+			this.recordsBySession.set(sessionId, list);
+		}
+	}
+
+	injectCompactionBlocks(sessionId: string, messages: unknown[]): unknown[] {
+		const records = this.recordsBySession.get(sessionId);
+		if (!records || records.length === 0) return messages;
+
+		let changed = false;
+		const next = messages.map((msg) => {
+			if (!isObject(msg) || msg.role !== "assistant") return msg;
+			const contentArr = Array.isArray(msg.content)
+				? msg.content
+				: typeof msg.content === "string"
+					? [{ type: "text", text: msg.content }]
+					: undefined;
+			if (!contentArr) return msg;
+			if (contentArr.some((b) => isObject(b) && b.type === "compaction")) {
+				return msg;
+			}
+			const fp = assistantTextFingerprint(contentArr);
+			if (!fp) return msg;
+			const match = records.find(
+				(r) => r.assistantTextKey.length > 0 && r.assistantTextKey === fp,
+			);
+			if (!match) return msg;
+			changed = true;
+			return {
+				...msg,
+				content: [
+					{ type: "compaction", content: match.compactionContent },
+					...contentArr,
+				],
+			};
+		});
+		return changed ? next : messages;
+	}
+
+	observeSseResponse(sessionId: string | undefined, response: Response): Response {
+		if (
+			!sessionId ||
+			!response.body ||
+			!response.headers
+				.get("content-type")
+				?.toLowerCase()
+				.includes("text/event-stream")
+		) {
+			return response;
+		}
+		const [clientBranch, observerBranch] = response.body.tee();
+		void this.consumeObserverStream(sessionId, observerBranch).catch(() => {});
+		return new Response(clientBranch, {
+			status: response.status,
+			statusText: response.statusText,
+			headers: response.headers,
+		});
+	}
+
+	private async consumeObserverStream(
+		sessionId: string,
+		stream: ReadableStream<Uint8Array>,
+	): Promise<void> {
+		const reader = stream.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		let compactionIndex = -1;
+		let compactionText = "";
+		let assistantText = "";
+
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				buffer += decoder.decode(value, { stream: true });
+				let nl: number;
+				while ((nl = buffer.indexOf("\n")) !== -1) {
+					const line = buffer.slice(0, nl).trim();
+					buffer = buffer.slice(nl + 1);
+					if (!line.startsWith("data:")) continue;
+					const jsonStr = line.slice(5).trim();
+					if (!jsonStr || jsonStr === "[DONE]") continue;
+					let evt: unknown;
+					try {
+						evt = JSON.parse(jsonStr);
+					} catch {
+						continue;
+					}
+					if (!isObject(evt)) continue;
+					if (evt.type === "content_block_start" && isObject(evt.content_block)) {
+						if (
+							evt.content_block.type === "compaction" &&
+							typeof evt.index === "number"
+						) {
+							compactionIndex = evt.index;
+							compactionText =
+								typeof evt.content_block.content === "string"
+									? evt.content_block.content
+									: "";
+						}
+					} else if (evt.type === "content_block_delta" && isObject(evt.delta)) {
+						if (
+							evt.index === compactionIndex &&
+							evt.delta.type === "compaction_delta" &&
+							typeof evt.delta.content === "string"
+						) {
+							compactionText += evt.delta.content;
+						} else if (
+							evt.delta.type === "text_delta" &&
+							typeof evt.delta.text === "string" &&
+							assistantText.length < 200
+						) {
+							assistantText += evt.delta.text;
+						}
+					}
+				}
+			}
+			if (compactionText.length > 0) {
+				this.record(
+					sessionId,
+					compactionText,
+					assistantText.trim().slice(0, 160),
+				);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+	}
+
+	reset(sessionId?: string): void {
+		if (sessionId) {
+			this.recordsBySession.delete(sessionId);
+		} else {
+			this.recordsBySession.clear();
+		}
+	}
+}
+
+export const sharedCompactionStore = new ServerCompactionStore();
+const sharedFilesOffloader = new FilesApiImageOffloader();
+
 export interface ClaudeCodeFetchOptions {
 	onResponse?: (response: Response) => void;
 	onStreamStall?: () => void;
 	streamIdleTimeoutMs?: number;
+	sessionId?: string;
+	filesApiImages?: boolean;
+	filesOffloader?: FilesApiImageOffloader;
+	compactionStore?: ServerCompactionStore;
 }
 
 export function createClaudeCodeFetch(
@@ -1001,13 +1229,44 @@ export function createClaudeCodeFetch(
 
 		const timeoutMs =
 			opts.streamIdleTimeoutMs ?? resolveStreamIdleTimeoutMs();
+		const compactActive =
+			(headers.get("anthropic-beta") ?? "").includes(COMPACT_BETA) ||
+			resolveContextManagementMode() === "compact";
+		const compactionStore = opts.compactionStore ?? sharedCompactionStore;
 		const finish = (response: Response) => {
 			opts.onResponse?.(response);
-			return wrapSseResponseWithIdleTimeout(
+			const guarded = wrapSseResponseWithIdleTimeout(
 				response,
 				timeoutMs,
 				opts.onStreamStall,
 			);
+			return compactActive && opts.sessionId
+				? compactionStore.observeSseResponse(opts.sessionId, guarded)
+				: guarded;
+		};
+
+		const requestUrl =
+			typeof input === "string"
+				? input
+				: input instanceof URL
+					? input.toString()
+					: input.url;
+		const offloadEnabled =
+			opts.filesApiImages ?? resolveFilesApiImagesEnabled();
+		const offloader = opts.filesOffloader ?? sharedFilesOffloader;
+
+		const prepareBody = async (rawBody: string): Promise<string> => {
+			let body = rawBody;
+			if (offloadEnabled) {
+				const offloaded = await offloader.offloadPayloadImages(
+					body,
+					requestUrl,
+					headers,
+					fetchImplementation,
+				);
+				body = offloaded.body;
+			}
+			return patchClaudeCodeCch(body);
 		};
 
 		const decodedBody = decodeRequestBody(init?.body);
@@ -1015,7 +1274,7 @@ export function createClaudeCodeFetch(
 			const response = await fetchImplementation(input, {
 				...init,
 				headers,
-				body: patchClaudeCodeCch(decodedBody),
+				body: await prepareBody(decodedBody),
 			});
 			return finish(response);
 		}
@@ -1023,7 +1282,7 @@ export function createClaudeCodeFetch(
 			const body = await input.clone().text();
 			const request = new Request(input, {
 				headers,
-				body: patchClaudeCodeCch(body),
+				body: await prepareBody(body),
 			});
 			const response = await fetchImplementation(request);
 			return finish(response);
@@ -1098,6 +1357,7 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 			claudeCodeHeaders(effectiveSessionId),
 		),
 		fetch: createClaudeCodeFetch(transport, {
+			sessionId: effectiveSessionId,
 			onResponse: telemetry
 				? (response) => telemetry.recordResponse(response.status, response.headers)
 				: undefined,

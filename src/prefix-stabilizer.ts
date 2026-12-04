@@ -137,6 +137,66 @@ function findNewestUserMessageIndex(messages: unknown[]): number {
 	return -1;
 }
 
+export const PREFIX_STABILIZER_ENTRY_TYPE = "pi-black:prefix-stabilizer";
+
+export interface PersistedPrefixStabilizerState {
+	version: 1;
+	blocks: unknown[];
+	combinedText: string;
+	lastSeenText: string;
+	injectedUpdates: Array<[number, { originalHash: string; updateText: string }]>;
+}
+
+export function readPrefixStabilizerState(
+	branch: readonly unknown[] | undefined,
+): PersistedPrefixStabilizerState | undefined {
+	if (!Array.isArray(branch)) return undefined;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (
+			isObject(entry) &&
+			entry.type === "custom" &&
+			entry.customType === PREFIX_STABILIZER_ENTRY_TYPE &&
+			isObject(entry.data) &&
+			entry.data.version === 1 &&
+			Array.isArray(entry.data.blocks) &&
+			typeof entry.data.combinedText === "string" &&
+			typeof entry.data.lastSeenText === "string" &&
+			Array.isArray(entry.data.injectedUpdates)
+		) {
+			const injectedUpdates: Array<
+				[number, { originalHash: string; updateText: string }]
+			> = [];
+			for (const pair of entry.data.injectedUpdates) {
+				if (
+					Array.isArray(pair) &&
+					pair.length === 2 &&
+					typeof pair[0] === "number" &&
+					isObject(pair[1]) &&
+					typeof pair[1].originalHash === "string" &&
+					typeof pair[1].updateText === "string"
+				) {
+					injectedUpdates.push([
+						pair[0],
+						{
+							originalHash: pair[1].originalHash,
+							updateText: pair[1].updateText,
+						},
+					]);
+				}
+			}
+			return {
+				version: 1,
+				blocks: cloneSystemBlocks(entry.data.blocks),
+				combinedText: entry.data.combinedText,
+				lastSeenText: entry.data.lastSeenText,
+				injectedUpdates,
+			};
+		}
+	}
+	return undefined;
+}
+
 export interface StabilizeResult {
 	payload: JsonObject;
 	quarantined: boolean;
@@ -148,6 +208,7 @@ interface PinnedSessionState {
 	combinedText: string;
 	lastSeenText: string;
 	injectedUpdates: Map<number, { originalHash: string; updateText: string }>;
+	dirty: boolean;
 }
 
 /**
@@ -208,6 +269,7 @@ export class PrefixStabilizer {
 				combinedText,
 				lastSeenText: combinedText,
 				injectedUpdates: new Map(),
+				dirty: true,
 			});
 			return { payload: input, quarantined: false, deltaLines: 0 };
 		}
@@ -216,6 +278,7 @@ export class PrefixStabilizer {
 		for (const idx of existing.injectedUpdates.keys()) {
 			if (idx >= input.messages.length) {
 				existing.injectedUpdates.delete(idx);
+				existing.dirty = true;
 			}
 		}
 
@@ -231,6 +294,7 @@ export class PrefixStabilizer {
 				combinedText,
 				lastSeenText: combinedText,
 				injectedUpdates: new Map(),
+				dirty: true,
 			});
 			return { payload: input, quarantined: false, deltaLines: 0 };
 		}
@@ -287,10 +351,12 @@ export class PrefixStabilizer {
 						originalHash,
 						updateText,
 					});
+					existing.dirty = true;
 					newDeltaLines = nonEmptyAdded.length;
 				}
 			}
 			existing.lastSeenText = combinedText;
+			existing.dirty = true;
 		}
 
 		const restoredSystem = [...leading, ...cloneSystemBlocks(existing.blocks)];
@@ -341,6 +407,53 @@ export class PrefixStabilizer {
 			}
 		}
 		return [...leading, ...cloneSystemBlocks(existing.blocks)];
+	}
+
+	exportState(
+		sessionId: string | undefined,
+	): PersistedPrefixStabilizerState | undefined {
+		if (!sessionId) return undefined;
+		const existing = this.pinnedBySession.get(sessionId);
+		if (!existing) return undefined;
+		return {
+			version: 1,
+			blocks: cloneSystemBlocks(existing.blocks),
+			combinedText: existing.combinedText,
+			lastSeenText: existing.lastSeenText,
+			injectedUpdates: [...existing.injectedUpdates.entries()].map(
+				([idx, rec]) => [idx, { ...rec }],
+			),
+		};
+	}
+
+	consumeDirtyState(
+		sessionId: string | undefined,
+	): PersistedPrefixStabilizerState | undefined {
+		if (!sessionId) return undefined;
+		const existing = this.pinnedBySession.get(sessionId);
+		if (!existing || !existing.dirty) return undefined;
+		existing.dirty = false;
+		return this.exportState(sessionId);
+	}
+
+	restoreState(
+		sessionId: string | undefined,
+		state: PersistedPrefixStabilizerState | undefined,
+	): void {
+		if (!sessionId) return;
+		if (!state) {
+			this.pinnedBySession.delete(sessionId);
+			return;
+		}
+		this.pinnedBySession.set(sessionId, {
+			blocks: cloneSystemBlocks(state.blocks),
+			combinedText: state.combinedText,
+			lastSeenText: state.lastSeenText,
+			injectedUpdates: new Map(
+				state.injectedUpdates.map(([idx, rec]) => [idx, { ...rec }]),
+			),
+			dirty: false,
+		});
 	}
 
 	reset(sessionId?: string): void {

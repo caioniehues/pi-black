@@ -118,6 +118,12 @@ export function resolveDedupReadsEnabled(
 	return !isDisabledFlag(env.PI_BLACK_DEDUP_READS);
 }
 
+export function resolveDedupImagesEnabled(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return !isDisabledFlag(env.PI_BLACK_DEDUP_IMAGES);
+}
+
 export function resolveColdImageEvictionEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -335,15 +341,49 @@ function alreadyCleared(content: unknown): boolean {
 	return false;
 }
 
+function imageBase64Data(block: ContentBlockLike): string {
+	return typeof block.data === "string"
+		? block.data
+		: isRecord(block.source) && typeof block.source.data === "string"
+			? block.source.data
+			: "";
+}
+
 function estimateImageBytes(block: ContentBlockLike): number {
-	const data =
-		typeof block.data === "string"
-			? block.data
-			: isRecord(block.source) && typeof block.source.data === "string"
-				? block.source.data
-				: "";
+	const data = imageBase64Data(block);
 	// Base64 expands raw bytes by 4/3.
 	return Math.floor((data.length * 3) / 4);
+}
+
+/**
+ * Estimates Anthropic vision tokens for an image block. For PNGs, parses IHDR
+ * width/height from the first 24 decoded bytes and applies Anthropic's 1568px
+ * long-edge cap and `width * height / 750` formula. Falls back to 1,600 tokens.
+ */
+export function estimateImageTokens(block: ContentBlockLike): number {
+	const data = imageBase64Data(block);
+	if (data.length >= 32) {
+		try {
+			const header = Buffer.from(data.slice(0, 48), "base64");
+			if (
+				header.length >= 24 &&
+				header[0] === 0x89 &&
+				header[1] === 0x50 &&
+				header[2] === 0x4e &&
+				header[3] === 0x47
+			) {
+				const w = header.readUInt32BE(16);
+				const h = header.readUInt32BE(20);
+				if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
+					const scale = Math.min(1, 1568 / Math.max(w, h));
+					return Math.max(1, Math.round((w * scale * h * scale) / 750));
+				}
+			}
+		} catch {
+			// Fall back to default estimate on malformed base64.
+		}
+	}
+	return 1_600;
 }
 
 function imageMimeType(block: ContentBlockLike): string {
@@ -565,6 +605,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	const clearedEntries: MicrocompactClearedEntry[] = [];
 	let imagesEvicted = 0;
 	let imageBytesSaved = 0;
+	let imageTokensSaved = 0;
 	let charsSaved = 0;
 
 	const next = messages.map((msg, index) => {
@@ -585,6 +626,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 					msgImagesEvicted++;
 					imagesEvicted++;
 					imageBytesSaved += bytes;
+					imageTokensSaved += estimateImageTokens(block);
 					const kb = Math.max(1, Math.round(bytes / 1024));
 					return {
 						type: "text",
@@ -657,9 +699,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	});
 
 	if (clearedCount === 0 && imagesEvicted === 0) return undefined;
-	// Estimate ~1,600 tokens per evicted screenshot in addition to text chars/4.
-	const estimatedTokensSaved =
-		Math.ceil(charsSaved / 4) + imagesEvicted * 1_600;
+	const estimatedTokensSaved = Math.ceil(charsSaved / 4) + imageTokensSaved;
 	return {
 		messages: next,
 		clearedCount,
@@ -676,8 +716,16 @@ export function microcompactMessages<T extends AgentMessageLike>(
 interface ActiveReadRecord {
 	sha256: string;
 	toolCallId: string;
+	filePath: string;
 	lineCount: number;
 	chars: number;
+	text: string;
+}
+
+interface ActiveImageRecord {
+	toolCallId: string;
+	toolName: string;
+	kb: number;
 }
 
 function readDedupeKey(args: Record<string, unknown> | undefined): string | undefined {
@@ -719,6 +767,8 @@ export function registerMicrocompact(
 	const pendingReads = new Map<string, { key: string; path: string }>();
 	// Active byte-exact reads currently live in context per session.
 	const activeReadsBySession = new Map<string, Map<string, ActiveReadRecord>>();
+	// Active byte-exact images currently live in context per session (sha256 -> record).
+	const activeImagesBySession = new Map<string, Map<string, ActiveImageRecord>>();
 	// Persisted tombstones/evictions per session so ephemeral `context` hooks
 	// stay byte-identical across subsequent turns without causing cache misses.
 	const clearedBySession = new Map<
@@ -730,10 +780,12 @@ export function registerMicrocompact(
 		if (sessionId) {
 			seenSessions.delete(sessionId);
 			activeReadsBySession.delete(sessionId);
+			activeImagesBySession.delete(sessionId);
 			clearedBySession.delete(sessionId);
 		} else {
 			seenSessions.clear();
 			activeReadsBySession.clear();
+			activeImagesBySession.clear();
 			clearedBySession.clear();
 		}
 		pendingReads.clear();
@@ -744,11 +796,18 @@ export function registerMicrocompact(
 		ids: readonly string[],
 	) => {
 		if (ids.length === 0) return;
-		const map = activeReadsBySession.get(sessionId);
-		if (!map) return;
 		const idSet = new Set(ids);
-		for (const [key, rec] of map.entries()) {
-			if (idSet.has(rec.toolCallId)) map.delete(key);
+		const map = activeReadsBySession.get(sessionId);
+		if (map) {
+			for (const [key, rec] of map.entries()) {
+				if (idSet.has(rec.toolCallId)) map.delete(key);
+			}
+		}
+		const imgMap = activeImagesBySession.get(sessionId);
+		if (imgMap) {
+			for (const [hash, rec] of imgMap.entries()) {
+				if (idSet.has(rec.toolCallId)) imgMap.delete(hash);
+			}
 		}
 	};
 
@@ -817,7 +876,53 @@ export function registerMicrocompact(
 			invalidatePathsForSession(sessionId, modifiedPaths);
 		}
 
-		// 1. Byte-exact duplicate `read` short-circuiting (zero stale-data risk).
+		// 0. Ingestion-time byte-identical image deduplication (0% cache invalidation).
+		// Applies to ALL tools (Read, codemode, etc.) when aggressive server clearing is off.
+		let contentAfterImageDedup = toolEvent.content;
+		let imageDedupChanged = false;
+		if (
+			!toolEvent.isError &&
+			resolveDedupImagesEnabled(env) &&
+			resolveContextManagementMode(env) !== "aggressive" &&
+			Array.isArray(toolEvent.content) &&
+			hasImageBlock(toolEvent.content)
+		) {
+			let sessionImages = activeImagesBySession.get(sessionId);
+			if (!sessionImages) {
+				sessionImages = new Map();
+				activeImagesBySession.set(sessionId, sessionImages);
+			}
+			const nextBlocks = (toolEvent.content as ContentBlockLike[]).map((block) => {
+				if (!isRecord(block) || block.type !== "image") return block;
+				const b64 = imageBase64Data(block);
+				if (b64.length === 0) return block;
+				const digest = createHash("sha256").update(b64).digest("hex");
+				const existingImg = sessionImages.get(digest);
+				const kb = Math.max(1, Math.round(estimateImageBytes(block) / 1024));
+				if (existingImg) {
+					imageDedupChanged = true;
+					const mime = imageMimeType(block);
+					const tokensSaved = estimateImageTokens(block);
+					telemetry?.recordDuplicateReadCollapsed(tokensSaved);
+					return {
+						type: "text",
+						text: `[Identical image to earlier ${existingImg.toolName} result (${mime}, ~${kb} KB, sha256:${digest.slice(0, 12)}) already in context.]`,
+					};
+				}
+				sessionImages.set(digest, {
+					toolCallId:
+						toolEvent.toolCallId ?? `img:${digest.slice(0, 12)}@${nowFn()}`,
+					toolName: toolEvent.toolName ?? "tool",
+					kb,
+				});
+				return block;
+			});
+			if (imageDedupChanged) {
+				contentAfterImageDedup = nextBlocks;
+			}
+		}
+
+		// 1. Byte-exact & subset-range duplicate `read` short-circuiting (zero stale-data risk).
 		// Skip when server-side `clear_tool_uses_20250919` (`aggressive`) is active
 		// because the server may have already cleared the earlier read.
 		if (
@@ -825,8 +930,8 @@ export function registerMicrocompact(
 			!toolEvent.isError &&
 			resolveDedupReadsEnabled(env) &&
 			resolveContextManagementMode(env) !== "aggressive" &&
-			Array.isArray(toolEvent.content) &&
-			toolEvent.content.every(
+			Array.isArray(contentAfterImageDedup) &&
+			contentAfterImageDedup.every(
 				(b) => isRecord(b) && b.type === "text" && typeof b.text === "string",
 			)
 		) {
@@ -843,13 +948,11 @@ export function registerMicrocompact(
 			const key = pending?.key ?? fallbackKey;
 			const filePath = pending?.path ?? fallbackKey?.split("::")[0];
 
-			if (key && filePath) {
-				const fullText = (toolEvent.content as Array<{ text: string }>)
+			if (key && filePath && !imageDedupChanged) {
+				const fullText = (contentAfterImageDedup as Array<{ text: string }>)
 					.map((b) => b.text)
 					.join("\n");
 				if (fullText.length >= DEDUP_READ_MIN_CHARS) {
-					const sessionId =
-						ctx?.sessionManager?.getSessionId?.() ?? "default";
 					let sessionReads = activeReadsBySession.get(sessionId);
 					if (!sessionReads) {
 						sessionReads = new Map();
@@ -870,28 +973,67 @@ export function registerMicrocompact(
 							};
 						}
 					} else {
+						// Check if any larger active read of the exact same file already
+						// contains this slice verbatim (subset-range deduplication).
+						let coveredBySuperset: ActiveReadRecord | undefined;
+						for (const rec of sessionReads.values()) {
+							if (
+								rec.filePath === filePath &&
+								rec.chars > fullText.length &&
+								rec.text.includes(fullText)
+							) {
+								coveredBySuperset = rec;
+								break;
+							}
+						}
+						if (coveredBySuperset) {
+							const pointer = `[Unchanged — slice of ${filePath} (${lineCount} lines, ${fullText.length.toLocaleString()} chars) already covered by earlier read still in context.]`;
+							if (pointer.length < fullText.length) {
+								telemetry?.recordDuplicateReadCollapsed(
+									Math.ceil((fullText.length - pointer.length) / 4),
+								);
+								return {
+									content: [
+										{ type: "text", text: pointer },
+									] as typeof event.content,
+								};
+							}
+						}
 						sessionReads.set(key, {
 							sha256: digest,
 							toolCallId: toolEvent.toolCallId ?? `${key}@${nowFn()}`,
+							filePath,
 							lineCount,
 							chars: fullText.length,
+							text: fullText,
 						});
 					}
 				}
 			}
 			// Never alter whitespace/newlines of non-duplicate `read` file contents.
+			if (imageDedupChanged) {
+				return { content: contentAfterImageDedup as typeof event.content };
+			}
 			return;
 		}
 
 		// 2. Ingestion-time terminal noise hygiene + runaway output spill for non-read tools.
 		const hygieneEnabled = resolveToolHygieneEnabled(env);
 		const maxChars = resolveMaxToolResultChars(env);
-		if (isRead || !Array.isArray(toolEvent.content)) return;
-		if (!hygieneEnabled && maxChars <= 0) return;
+		if (isRead || !Array.isArray(contentAfterImageDedup)) {
+			return imageDedupChanged
+				? { content: contentAfterImageDedup as typeof event.content }
+				: undefined;
+		}
+		if (!hygieneEnabled && maxChars <= 0) {
+			return imageDedupChanged
+				? { content: contentAfterImageDedup as typeof event.content }
+				: undefined;
+		}
 
-		let changed = false;
+		let changed = imageDedupChanged;
 		let hygieneSaved = 0;
-		const nextContent = toolEvent.content.map((block) => {
+		const nextContent = contentAfterImageDedup.map((block) => {
 			if (
 				isRecord(block) &&
 				block.type === "text" &&
