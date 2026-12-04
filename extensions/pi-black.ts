@@ -12,11 +12,15 @@ import {
 } from "../src/cache-ttl.ts";
 import {
 	createIdentityResolver,
+	readServerCompactionState,
 	resolveClaudeCodeEntrypoint,
 	resolveClaudeCodeVersion,
 	resolveContextManagementMode,
+	SERVER_COMPACTION_ENTRY_TYPE,
 	sharedCompactionStore,
+	sharedFilesOffloader,
 } from "../src/claude-code-protocol.ts";
+import { FILES_API_ENTRY_TYPE, readFilesApiState } from "../src/files-api.ts";
 import {
 	isSupportedPiVersion,
 	MINIMUM_SUPPORTED_PI_VERSION,
@@ -59,6 +63,7 @@ import {
 	registerThinkingBinding,
 	resolveThinkingBindingEnabled,
 } from "../src/thinking-binding.ts";
+import { isDisabledFlag } from "../src/utils.ts";
 
 const TELEMETRY_STATUS_KEY = "pi-black-telemetry";
 const CACHE_WARM_SUPPRESS_REMAINING_MS = 10 * 60 * 1000;
@@ -84,16 +89,7 @@ function isFlagEnabled(
 	defaultValue = true,
 ): boolean {
 	if (value === undefined) return defaultValue;
-	const normalized = value.trim().toLowerCase();
-	if (
-		normalized === "0" ||
-		normalized === "false" ||
-		normalized === "no" ||
-		normalized === "off"
-	) {
-		return false;
-	}
-	return true;
+	return !isDisabledFlag(value);
 }
 
 export default function piBlack(pi: ExtensionAPI): void {
@@ -130,7 +126,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 		//    conversation warm for >10 more minutes.
 		// 2) Stop speculative idle warming when 5h quota utilization is >= 85%.
 		// 3) Cap consecutive unattended warm pings when user is AFK.
-		pi.on("cache_warming_decision", (event) => {
+		pi.on("cache_warming_decision", (event, ctx) => {
 			if (event.action !== "warm") return;
 			const snap = telemetry.snapshot();
 			if (
@@ -140,8 +136,11 @@ export default function piBlack(pi: ExtensionAPI): void {
 				telemetry.recordCacheWarmSuppressed();
 				return { action: "stop" as const };
 			}
-			if (snap.lastResponseAt !== undefined) {
-				const remaining = snap.lastCacheTtlMs - (Date.now() - snap.lastResponseAt);
+			const sessionId = ctx?.sessionManager?.getSessionId?.();
+			const warmth = telemetry.getSessionWarmth(sessionId);
+			if (warmth.lastResponseAt !== undefined) {
+				const remaining =
+					warmth.lastCacheTtlMs - (Date.now() - warmth.lastResponseAt);
 				if (remaining > CACHE_WARM_SUPPRESS_REMAINING_MS) {
 					telemetry.recordCacheWarmSuppressed();
 					return { action: "stop" as const };
@@ -178,11 +177,16 @@ export default function piBlack(pi: ExtensionAPI): void {
 					: [];
 			telemetry.restoreWarmth(sessionId, readWarmthState(branch));
 			stabilizer.restoreState(sessionId, readPrefixStabilizerState(branch));
+			sharedFilesOffloader.restoreState(sessionId, readFilesApiState(branch));
+			sharedCompactionStore.restoreState(
+				sessionId,
+				readServerCompactionState(branch),
+			);
 		});
 
 		pi.on("session_compact", (_event, ctx) => {
-			telemetry.recordCompaction();
 			const sid = ctx.sessionManager.getSessionId();
+			telemetry.recordCompaction(sid);
 			stabilizer.reset(sid);
 			sharedCompactionStore.reset(sid);
 		});
@@ -190,11 +194,22 @@ export default function piBlack(pi: ExtensionAPI): void {
 		pi.on("session_tree", (_event, ctx) => {
 			consecutiveIdleWarmPings = 0;
 			const sessionId = ctx.sessionManager.getSessionId();
-			sharedCompactionStore.reset(sessionId);
 			const branch =
 				typeof ctx.sessionManager.getBranch === "function"
 					? ctx.sessionManager.getBranch()
 					: [];
+			const restoredFiles = readFilesApiState(branch);
+			if (restoredFiles) {
+				sharedFilesOffloader.restoreState(sessionId, restoredFiles);
+			} else {
+				sharedFilesOffloader.reset(sessionId);
+			}
+			const restoredCompaction = readServerCompactionState(branch);
+			if (restoredCompaction) {
+				sharedCompactionStore.restoreState(sessionId, restoredCompaction);
+			} else {
+				sharedCompactionStore.reset(sessionId);
+			}
 			const restored = readPrefixStabilizerState(branch);
 			if (restored) {
 				stabilizer.restoreState(sessionId, restored);
@@ -222,14 +237,23 @@ export default function piBlack(pi: ExtensionAPI): void {
 				? telemetry.recordUsage(message.usage, Date.now(), sessionId)
 				: undefined;
 
-			// Persist warmth stamp and prefix-stabilizer state into the session branch
-			// so /reload, /tree, /fork, and quick `pi -c` resumes stay cache-aligned.
+			// Persist warmth stamp, prefix-stabilizer, Files API, and server-compaction
+			// state into the session branch so /reload, /tree, /fork, and `pi -c` stay cache-aligned.
 			if (sessionId && typeof pi.appendEntry === "function") {
 				const warmth = telemetry.buildWarmthState(sessionId);
 				if (warmth) pi.appendEntry(WARMTH_ENTRY_TYPE, warmth);
 				const dirtyStabilizer = stabilizer.consumeDirtyState(sessionId);
 				if (dirtyStabilizer) {
 					pi.appendEntry(PREFIX_STABILIZER_ENTRY_TYPE, dirtyStabilizer);
+				}
+				const dirtyFiles = sharedFilesOffloader.consumeDirtyState(sessionId);
+				if (dirtyFiles) {
+					pi.appendEntry(FILES_API_ENTRY_TYPE, dirtyFiles);
+				}
+				const dirtyCompaction =
+					sharedCompactionStore.consumeDirtyState(sessionId);
+				if (dirtyCompaction) {
+					pi.appendEntry(SERVER_COMPACTION_ENTRY_TYPE, dirtyCompaction);
 				}
 			}
 
@@ -258,11 +282,11 @@ export default function piBlack(pi: ExtensionAPI): void {
 			) {
 				ctx.ui.setStatus(
 					TELEMETRY_STATUS_KEY,
-					telemetry.formatFooterStatus(currentCacheTtl()),
+					telemetry.formatFooterStatus(currentCacheTtl(), Date.now(), sessionId),
 				);
 			}
 
-			const drift = telemetry.consumePendingDriftAlert();
+			const drift = telemetry.consumePendingDriftAlert(sessionId);
 			if (
 				drift &&
 				ctx?.hasUI &&
@@ -288,7 +312,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 				const haikuWarning = telemetry.checkHaikuPricingCliff(
 					sessionId,
 					message?.model ?? ctx.model?.id,
-					telemetry.observedCachedTokens(),
+					telemetry.observedCachedTokens(sessionId),
 				);
 				if (haikuWarning) {
 					ctx.ui.notify(haikuWarning, "warning");
@@ -300,6 +324,8 @@ export default function piBlack(pi: ExtensionAPI): void {
 			const sessionId = ctx.sessionManager.getSessionId();
 			telemetry.clearSession(sessionId);
 			stabilizer.reset(sessionId);
+			sharedFilesOffloader.reset(sessionId);
+			sharedCompactionStore.reset(sessionId);
 			if (ctx?.hasUI && typeof ctx.ui?.setStatus === "function") {
 				ctx.ui.setStatus(TELEMETRY_STATUS_KEY, undefined);
 			}
@@ -338,6 +364,9 @@ export default function piBlack(pi: ExtensionAPI): void {
 							ctx.ui.notify(res.error, "error");
 							return;
 						}
+						if (!parts[2] || res.resetKeys.includes("cacheTtl")) {
+							telemetry.clearSticky1h(ctx.sessionManager?.getSessionId?.());
+						}
 						applyCacheTtlStatus(ctx);
 						ctx.ui.notify(
 							parts[2]
@@ -358,6 +387,9 @@ export default function piBlack(pi: ExtensionAPI): void {
 					if (!res.ok) {
 						ctx.ui.notify(res.error, "error");
 						return;
+					}
+					if (res.spec.key === "cacheTtl") {
+						telemetry.clearSticky1h(ctx.sessionManager?.getSessionId?.());
 					}
 					applyCacheTtlStatus(ctx);
 					if (
@@ -415,6 +447,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 						(requested as CacheTtl | undefined) ??
 						nextCacheTtlCycle(currentCacheTtl());
 					setCacheTtl(next);
+					telemetry.clearSticky1h(ctx.sessionManager?.getSessionId?.());
 					if (typeof pi.appendEntry === "function") {
 						pi.appendEntry(CACHE_TTL_ENTRY_TYPE, { ttl: next });
 					}

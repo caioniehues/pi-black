@@ -113,11 +113,16 @@ Empirically tested on `claude-sonnet-4-6` against live Pro/Max OAuth (`api.anthr
 - **Part A (Implemented):**
   - Ingestion-time byte-identical image deduplication across all tools (`dedupImages`, default `true`) in `src/microcompact.ts`.
   - Accurate PNG IHDR vision token estimation (`estimateImageTokens`) in `src/microcompact.ts`.
-  - Files API image offloading (`filesApiImages`, default `true`, `>=8 KB`, SHA-256 cached `file_id`, graceful fallback) in `src/files-api.ts` + `src/claude-code-protocol.ts`.
+  - Files API image offloading (`filesApiImages`, default `true`, `>=8 KB`, SHA-256 cached `file_id`, persisted per session via `pi-black:files-api` with 400/404 auto-eviction and graceful fallback) in `src/files-api.ts` + `src/claude-code-protocol.ts`.
 - **Part B (Implemented):**
   - Server-side compaction mode `contextManagement: "compact"` (`compact_20260112` + `compact-2026-01-12` beta + `serverCompactTrigger`, default `150_000`, min `50_000`) in `src/claude-code-protocol.ts`.
-  - `ServerCompactionStore` SSE observer & Turn N+1 replay so streamed `compaction` blocks survive `@earendil-works/pi-ai`.
+  - `ServerCompactionStore` SSE observer, branch persistence (`pi-black:server-compaction`), and ordered Turn N+1 replay so streamed `compaction` blocks survive `@earendil-works/pi-ai` and reloads.
 - **Part C (Implemented):**
   - `PrefixStabilizer` state persistence across `/tree`, `/fork`, and `/reload` (`pi-black:prefix-stabilizer` branch entry) in `src/prefix-stabilizer.ts` + `extensions/pi-black.ts`.
   - `CacheWarmer` idle ping cap (`maxIdleWarmPings`, default `3`) reset on `turn_start`/`agent_start` in `extensions/pi-black.ts`.
   - Subset line-range read deduplication with byte-exact substring verification and per-file dirty tracking in `src/microcompact.ts`.
+- **Part D (Implemented):**
+  - Position-aware break-even math (`evaluateWarmBreakeven`) + suffix-first & value-scored eviction (`preserveUnmodifiedReads`) in `src/microcompact.ts`.
+  - Opt-in turn-aware dynamic trailing effort (`dynamicEffort` / `PI_BLACK_DYNAMIC_EFFORT`, default `false`) in `src/cache-optimizer.ts`.
+  - Cadence-aware `auto` TTL (stays on `5m` during `<3m` rapid loops, sticky promotion to `1h` on `3m+` gaps or ratchet) in `src/telemetry.ts` + `src/cache-optimizer.ts`.
+  - Per-session drift/compaction forensics isolation in `src/telemetry.ts` and cache-tier breakdown (`read` / `5m-write` / `1h-write` / `input`) in `/pi-black stats` (`src/stats-ledger.ts`).

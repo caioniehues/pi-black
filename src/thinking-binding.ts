@@ -1,8 +1,15 @@
 import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { canonicalizeTools } from "./cache-optimizer.ts";
+import {
+	AGENT_SDK_SYSTEM_PROMPT,
+	LEGACY_PI_OAUTH_SYSTEM_PROMPT,
+	resolveScrubHarnessIdentityEnabled,
+	scrubStockHarnessIdentity,
+} from "./claude-code-protocol.ts";
 import type { PrefixStabilizer } from "./prefix-stabilizer.ts";
 import type { PiBlackTelemetry } from "./telemetry.ts";
+import { isDisabledFlag, isObject as isRecord, stripCacheControl } from "./utils.ts";
 
 export const BINDING_ENTRY_TYPE = "pi-black:thinking-binding";
 
@@ -47,23 +54,10 @@ interface AgentMessageLike {
 	[key: string]: unknown;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function resolveThinkingBindingEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-	const value = env.PI_BLACK_THINKING_BINDING?.trim().toLowerCase();
-	if (
-		value === "0" ||
-		value === "false" ||
-		value === "no" ||
-		value === "off"
-	) {
-		return false;
-	}
-	return true;
+	return !isDisabledFlag(env.PI_BLACK_THINKING_BINDING);
 }
 
 function isAnthropicMessage(value: unknown): value is AnthropicMessage {
@@ -107,30 +101,38 @@ export function readBindingState(
 	return undefined;
 }
 
-function normalizeSystemForFingerprint(system: unknown): unknown {
+function normalizeSystemForFingerprint(
+	system: unknown,
+	env: NodeJS.ProcessEnv = process.env,
+): unknown {
 	if (!Array.isArray(system) || system.length === 0) return system;
-	const first = system[0];
-	if (
-		!isRecord(first) ||
-		typeof first.text !== "string" ||
-		!first.text.startsWith("x-anthropic-billing-header: ")
-	) {
-		return system;
-	}
-	// Mask the per-request body checksum so normal message growth does not look
-	// like a system-prompt prefix change, while still detecting cc_version /
-	// entrypoint changes.
-	const maskedText = first.text.replace(/; cch=[0-9a-f]{5};$/u, "; cch=00000;");
-	return [{ ...first, text: maskedText }, ...system.slice(1)];
-}
-
-function stripCacheControlRecursive(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(stripCacheControlRecursive);
-	if (!isRecord(value)) return value;
-	const out: Record<string, unknown> = {};
-	for (const [k, v] of Object.entries(value)) {
-		if (k === "cache_control") continue;
-		out[k] = stripCacheControlRecursive(v);
+	const scrub = resolveScrubHarnessIdentityEnabled(env);
+	const out: unknown[] = [];
+	for (let i = 0; i < system.length; i++) {
+		const block = system[i];
+		if (!isRecord(block) || typeof block.text !== "string") {
+			out.push(block);
+			continue;
+		}
+		if (i === 0 && block.text.startsWith("x-anthropic-billing-header: ")) {
+			// Mask the per-request body checksum so normal message growth does not look
+			// like a system-prompt prefix change, while still detecting cc_version /
+			// entrypoint changes.
+			const maskedText = block.text.replace(
+				/; cch=[0-9a-f]{5};$/u,
+				"; cch=00000;",
+			);
+			out.push({ ...block, text: maskedText });
+			continue;
+		}
+		if (
+			block.text === LEGACY_PI_OAUTH_SYSTEM_PROMPT ||
+			block.text === AGENT_SDK_SYSTEM_PROMPT
+		) {
+			continue;
+		}
+		const text = scrub ? scrubStockHarnessIdentity(block.text) : block.text;
+		out.push(text === block.text ? block : { ...block, text });
 	}
 	return out;
 }
@@ -141,15 +143,18 @@ function normalizeToolsForFingerprint(tools: unknown): unknown {
 		tools: tools.map((t) => (isRecord(t) ? { ...t } : t)),
 	};
 	canonicalizeTools(clone);
-	return stripCacheControlRecursive(clone.tools);
+	return stripCacheControl(clone.tools);
 }
 
 /** Anthropic binds each thinking signature to the system prompt and tool set that produced it. */
-export function fingerprintPrefix(payload: AnthropicPayload): string {
+export function fingerprintPrefix(
+	payload: AnthropicPayload,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
 	return createHash("sha256")
 		.update(
 			JSON.stringify(
-				stripCacheControlRecursive(normalizeSystemForFingerprint(payload.system)) ??
+				stripCacheControl(normalizeSystemForFingerprint(payload.system, env)) ??
 					null,
 			),
 		)
@@ -295,7 +300,10 @@ export function registerThinkingBinding(
 		const effectiveSystem = stabilizer
 			? stabilizer.previewEffectiveSystem(sessionId, payload.system, env)
 			: payload.system;
-		fingerprint = fingerprintPrefix({ ...payload, system: effectiveSystem });
+		fingerprint = fingerprintPrefix(
+			{ ...payload, system: effectiveSystem },
+			env,
+		);
 		const previous = readBindingState(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);

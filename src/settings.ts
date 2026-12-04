@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { isObject } from "./utils.ts";
 
 export type SettingType = "enum" | "boolean" | "number";
 
@@ -154,7 +155,14 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		envVar: "PI_BLACK_FILES_API_IMAGES",
 		type: "boolean",
 		defaultValue: true,
-		description: "Offload base64 images (>=8 KB) to Anthropic Files API file_id references",
+		description: "Offload base64 images (>=8 KB) to Anthropic Files API file_id references (persisted per session)",
+	},
+	{
+		key: "dynamicEffort",
+		envVar: "PI_BLACK_DYNAMIC_EFFORT",
+		type: "boolean",
+		defaultValue: false,
+		description: "Step trailing mid-convo effort to medium on mechanical/confirmation turns (opt-in)",
 	},
 	{
 		key: "maxIdleWarmPings",
@@ -253,10 +261,6 @@ export function defaultSettingsPath(
 ): string {
 	const agentDir = env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 	return join(agentDir, "pi-black.json");
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function readConfigRoot(filePath: string): Record<string, unknown> {
@@ -429,12 +433,14 @@ export function resetSavedSettings(
 		}
 		delete saved[spec.key];
 		delete env[spec.envVar];
+		if (spec.key === "cacheTtl") delete env.PI_CACHE_RETENTION;
 		writeSavedSettings(filePath, saved);
 		return { ok: true, resetKeys: [spec.key] };
 	}
 	for (const spec of SETTINGS_SPECS) {
 		delete env[spec.envVar];
 	}
+	delete env.PI_CACHE_RETENTION;
 	writeSavedSettings(filePath, {});
 	return { ok: true, resetKeys: SETTINGS_SPECS.map((s) => s.key) };
 }

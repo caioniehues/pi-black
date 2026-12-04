@@ -2,6 +2,13 @@ import {
 	enforceCacheControlBudget,
 	MAX_ANTHROPIC_CACHE_BREAKPOINTS,
 } from "./telemetry.ts";
+import {
+	AGENT_SDK_SYSTEM_PROMPT,
+	isDisabledFlag,
+	isEnabledFlag,
+	isObject,
+	type JsonObject,
+} from "./utils.ts";
 
 export type CacheTtlMode = "auto" | "5m" | "1h";
 
@@ -14,25 +21,16 @@ const MIN_MESSAGES_FOR_ANCHOR = 10;
 const STATIC_SYSTEM_SPLIT_RE =
 	/\n\n(<(?:project_context|skills|cwd)>\n)/u;
 const MIN_STATIC_SPLIT_CHARS = 200;
-const AGENT_SDK_SYSTEM_PROMPT =
-	"You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 const TTL_5M_MS = 5 * 60 * 1000;
 const TTL_1H_MS = 60 * 60 * 1000;
+const CADENCE_PROMOTE_GAP_MS = 3 * 60 * 1000;
+const SHORT_CONFIRMATION_RE =
+	/^(?:yes|y|ok|okay|sure|yep|go ahead|do it|continue|proceed|looks good|lgtm|ship it|commit|push|run tests?|thanks|thank you)[.!]*$/iu;
 
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isDisabledFlag(value: string | undefined): boolean {
-	const normalized = value?.trim().toLowerCase();
-	return (
-		normalized === "0" ||
-		normalized === "false" ||
-		normalized === "no" ||
-		normalized === "off"
-	);
+export function resolveDynamicEffortEnabled(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return isEnabledFlag(env.PI_BLACK_DYNAMIC_EFFORT);
 }
 
 export function resolveCacheTtlMode(
@@ -418,6 +416,88 @@ export function applyQuotaEffortGovernor(
 	return true;
 }
 
+function isShortConfirmation(text: string): boolean {
+	const trimmed = text.trim();
+	return (
+		trimmed.length > 0 &&
+		trimmed.length <= 40 &&
+		!trimmed.includes("?") &&
+		!trimmed.includes("```") &&
+		SHORT_CONFIRMATION_RE.test(trimmed)
+	);
+}
+
+/**
+ * Steps down Pi's trailing mid-conversation effort marker to `medium` on
+ * clearly mechanical turns (small clean tool-result continuations or short
+ * confirmations). Never touches top-level `payload.output_config`, preserving
+ * the prompt cache.
+ */
+export function applyDynamicTurnEffort(payload: JsonObject): boolean {
+	if (!Array.isArray(payload.messages) || payload.messages.length < 2) {
+		return false;
+	}
+	const lastIndex = payload.messages.length - 1;
+	const last = payload.messages[lastIndex];
+	if (
+		!isObject(last) ||
+		last.role !== "system" ||
+		!Array.isArray(last.content) ||
+		last.content.length !== 0 ||
+		!isObject(last.output_config)
+	) {
+		return false;
+	}
+	const effort = last.output_config.effort;
+	if (effort !== "high" && effort !== "xhigh" && effort !== "max") {
+		return false;
+	}
+
+	const prev = payload.messages[lastIndex - 1];
+	if (!isObject(prev) || prev.role !== "user") return false;
+
+	let isMechanical = false;
+	if (typeof prev.content === "string") {
+		isMechanical = isShortConfirmation(prev.content);
+	} else if (Array.isArray(prev.content) && prev.content.length > 0) {
+		const allCleanToolResults = prev.content.every(
+			(b) => isObject(b) && b.type === "tool_result" && b.is_error !== true,
+		);
+		if (allCleanToolResults) {
+			let totalChars = 0;
+			for (const b of prev.content) {
+				if (!isObject(b)) continue;
+				if (typeof b.content === "string") {
+					totalChars += b.content.length;
+				} else if (Array.isArray(b.content)) {
+					for (const sub of b.content) {
+						if (isObject(sub) && typeof sub.text === "string") {
+							totalChars += sub.text.length;
+						}
+					}
+				}
+			}
+			isMechanical = totalChars < 4_000;
+		} else if (
+			prev.content.every(
+				(b) => isObject(b) && b.type === "text" && typeof b.text === "string",
+			)
+		) {
+			const joined = prev.content
+				.map((b) => (isObject(b) && typeof b.text === "string" ? b.text : ""))
+				.join("\n");
+			isMechanical = isShortConfirmation(joined);
+		}
+	}
+
+	if (!isMechanical) return false;
+	payload.messages[lastIndex] = {
+		...last,
+		output_config: { ...last.output_config, effort: "medium" },
+	};
+	return true;
+}
+
 export interface WarmPingSnapshot {
 	prefixTtl: "5m" | "1h";
 	messageTtl: "5m" | "1h";
@@ -436,14 +516,21 @@ export interface OptimizePayloadOptions {
 	warmPingPin?: WarmPingSnapshot;
 	/** Ratchet messages TTL to 1h in auto mode after an observed ttl-expired miss. */
 	ratchetMessageTtl?: boolean;
+	/** Sticky 1h message TTL once auto mode promoted this session to 1h. */
+	stickyMessage1h?: boolean;
+	/** Max recent inter-turn gap in ms for cadence-aware auto TTL. */
+	maxRecentGapMs?: number;
 	/** Keep tiny headless/subagent runs (<10k tokens) on 5m prefix TTL in auto mode. */
 	headlessThrift?: boolean;
+	/** Step down trailing mid-convo effort on mechanical/confirmation turns. */
+	dynamicEffort?: boolean;
 	env?: NodeJS.ProcessEnv;
 }
 
 export interface OptimizePayloadResult {
 	payload: JsonObject;
 	effectiveMessageTtlMs: number;
+	autoPromoted1h: boolean;
 	usedLongTtl: boolean;
 	effortDowngraded: boolean;
 	breakpointsTrimmed: number;
@@ -516,6 +603,12 @@ export function optimizeAnthropicPayload(
 			opts.fiveHourUtilization,
 			effortThreshold,
 		);
+		if (
+			!effortDowngraded &&
+			(opts.dynamicEffort ?? resolveDynamicEffortEnabled(env))
+		) {
+			effortDowngraded = applyDynamicTurnEffort(payload);
+		}
 	}
 
 	// Respect explicit cacheRetention: "none" (no cache_control anywhere).
@@ -523,6 +616,7 @@ export function optimizeAnthropicPayload(
 		return {
 			payload,
 			effectiveMessageTtlMs: TTL_5M_MS,
+			autoPromoted1h: false,
 			usedLongTtl: false,
 			effortDowngraded,
 			breakpointsTrimmed: 0,
@@ -569,13 +663,18 @@ export function optimizeAnthropicPayload(
 		: ttlMode === "5m" || isSmallHeadless
 			? "5m"
 			: "1h";
+	const cadenceAllows1h =
+		opts.maxRecentGapMs === undefined ||
+		opts.maxRecentGapMs >= CADENCE_PROMOTE_GAP_MS;
 	const messageTtl: "5m" | "1h" = isWarmPing
 		? (opts.warmPingPin?.messageTtl ?? "5m")
 		: ttlMode === "1h"
 			? "1h"
 			: ttlMode === "5m" || isSmallHeadless
 				? "5m"
-				: opts.ratchetMessageTtl || estimatedTokens >= autoThreshold
+				: opts.ratchetMessageTtl ||
+						opts.stickyMessage1h ||
+						(estimatedTokens >= autoThreshold && cadenceAllows1h)
 					? "1h"
 					: "5m";
 
@@ -651,6 +750,7 @@ export function optimizeAnthropicPayload(
 	return {
 		payload,
 		effectiveMessageTtlMs: messageTtl === "1h" ? TTL_1H_MS : TTL_5M_MS,
+		autoPromoted1h: !isWarmPing && ttlMode === "auto" && messageTtl === "1h",
 		usedLongTtl,
 		effortDowngraded,
 		breakpointsTrimmed,

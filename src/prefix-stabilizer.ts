@@ -1,24 +1,18 @@
 import { createHash } from "node:crypto";
-
-type JsonObject = Record<string, unknown>;
+import {
+	AGENT_SDK_SYSTEM_PROMPT,
+	LEGACY_PI_OAUTH_SYSTEM_PROMPT,
+	resolveScrubHarnessIdentityEnabled,
+	scrubStockHarnessIdentity,
+} from "./claude-code-protocol.ts";
+import {
+	isDisabledFlag,
+	isObject,
+	type JsonObject,
+	stripCacheControl,
+} from "./utils.ts";
 
 const MAX_QUARANTINE_DIFF_RATIO = 0.4;
-const AGENT_SDK_SYSTEM_PROMPT =
-	"You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isDisabledFlag(value: string | undefined): boolean {
-	const normalized = value?.trim().toLowerCase();
-	return (
-		normalized === "0" ||
-		normalized === "false" ||
-		normalized === "no" ||
-		normalized === "off"
-	);
-}
 
 export function resolvePinSystemPrefixEnabled(
 	env: NodeJS.ProcessEnv = process.env,
@@ -34,7 +28,10 @@ function isBillingBlock(block: unknown): boolean {
 	);
 }
 
-function extractTailSystemTexts(system: unknown): string[] {
+function extractTailSystemTexts(
+	system: unknown,
+	scrubHarness = false,
+): string[] {
 	if (!Array.isArray(system)) return [];
 	const texts: string[] = [];
 	for (const block of system) {
@@ -44,8 +41,13 @@ function extractTailSystemTexts(system: unknown): string[] {
 			block.type === "text" &&
 			typeof block.text === "string"
 		) {
-			if (block.text === AGENT_SDK_SYSTEM_PROMPT) continue;
-			texts.push(block.text);
+			if (
+				block.text === AGENT_SDK_SYSTEM_PROMPT ||
+				block.text === LEGACY_PI_OAUTH_SYSTEM_PROMPT
+			) {
+				continue;
+			}
+			texts.push(scrubHarness ? scrubStockHarnessIdentity(block.text) : block.text);
 		}
 	}
 	return texts;
@@ -76,18 +78,8 @@ function computeLineDelta(
 }
 
 function hashMessageWithoutCacheControl(msg: unknown): string {
-	const strip = (v: unknown): unknown => {
-		if (Array.isArray(v)) return v.map(strip);
-		if (!isObject(v)) return v;
-		const out: JsonObject = {};
-		for (const [k, val] of Object.entries(v)) {
-			if (k === "cache_control") continue;
-			out[k] = strip(val);
-		}
-		return out;
-	};
 	return createHash("sha256")
-		.update(JSON.stringify(strip(msg)) ?? "")
+		.update(JSON.stringify(stripCacheControl(msg)) ?? "")
 		.digest("hex")
 		.slice(0, 16);
 }
@@ -391,7 +383,10 @@ export class PrefixStabilizer {
 		}
 		const existing = this.pinnedBySession.get(sessionId);
 		if (!existing) return system;
-		const tailTexts = extractTailSystemTexts(system);
+		const tailTexts = extractTailSystemTexts(
+			system,
+			resolveScrubHarnessIdentityEnabled(env),
+		);
 		if (tailTexts.length === 0) return system;
 		const combinedText = tailTexts.join("\n\n");
 		if (existing.combinedText === combinedText) return system;

@@ -1,31 +1,52 @@
 import { createHash } from "node:crypto";
+import { isDisabledFlag, isObject, type JsonObject } from "./utils.ts";
 
 export const FILES_API_BETA = "files-api-2025-04-14";
+export const FILES_API_ENTRY_TYPE = "pi-black:files-api";
 const DEFAULT_MIN_OFFLOAD_BYTES = 8 * 1024;
 const MAX_CACHED_FILE_IDS = 512;
+const BASE64_TYPE_RE = /"type"\s*:\s*"base64"/u;
+
+export interface PersistedFilesApiState {
+	version: 1;
+	entries: Record<string, string>;
+}
+
+interface SessionEntryLike {
+	type?: string;
+	customType?: string;
+	data?: unknown;
+}
+
+export function readFilesApiState(
+	branch: readonly unknown[],
+): PersistedFilesApiState | undefined {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i] as SessionEntryLike | undefined;
+		if (
+			entry?.type !== "custom" ||
+			entry.customType !== FILES_API_ENTRY_TYPE ||
+			!isObject(entry.data) ||
+			entry.data.version !== 1 ||
+			!isObject(entry.data.entries)
+		) {
+			continue;
+		}
+		const entries: Record<string, string> = {};
+		for (const [hash, fileId] of Object.entries(entry.data.entries)) {
+			if (typeof fileId === "string" && fileId.length > 0) {
+				entries[hash] = fileId;
+			}
+		}
+		return { version: 1, entries };
+	}
+	return undefined;
+}
 
 type FetchFunction = (
 	input: string | URL | Request,
 	init?: RequestInit,
 ) => Promise<Response>;
-
-interface JsonObject {
-	[key: string]: unknown;
-}
-
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isDisabledFlag(value: string | undefined): boolean {
-	const normalized = value?.trim().toLowerCase();
-	return (
-		normalized === "0" ||
-		normalized === "false" ||
-		normalized === "no" ||
-		normalized === "off"
-	);
-}
 
 export function resolveFilesApiImagesEnabled(
 	env: NodeJS.ProcessEnv = process.env,
@@ -97,10 +118,92 @@ export interface OffloadImagesResult {
  */
 export class FilesApiImageOffloader {
 	private readonly fileIdByHash = new Map<string, string>();
+	private readonly sessionHashes = new Map<string, Set<string>>();
+	private readonly dirtySessions = new Set<string>();
 	private readonly minBytes: number;
 
 	constructor(minBytes = DEFAULT_MIN_OFFLOAD_BYTES) {
 		this.minBytes = minBytes;
+	}
+
+	private recordMapping(
+		hash: string,
+		fileId: string,
+		sessionId?: string,
+		markDirty = true,
+	): void {
+		if (this.fileIdByHash.size >= MAX_CACHED_FILE_IDS) {
+			const oldest = this.fileIdByHash.keys().next().value;
+			if (oldest !== undefined) this.fileIdByHash.delete(oldest);
+		}
+		this.fileIdByHash.set(hash, fileId);
+		if (sessionId) {
+			let set = this.sessionHashes.get(sessionId);
+			if (!set) {
+				set = new Set();
+				this.sessionHashes.set(sessionId, set);
+			}
+			set.add(hash);
+			if (markDirty) this.dirtySessions.add(sessionId);
+		}
+	}
+
+	restoreState(
+		sessionId: string | undefined,
+		state: PersistedFilesApiState | undefined,
+	): void {
+		if (!sessionId || !state) return;
+		this.reset(sessionId);
+		for (const [hash, fileId] of Object.entries(state.entries)) {
+			this.recordMapping(hash, fileId, sessionId, false);
+		}
+		this.dirtySessions.delete(sessionId);
+	}
+
+	consumeDirtyState(
+		sessionId: string | undefined,
+	): PersistedFilesApiState | undefined {
+		if (!sessionId || !this.dirtySessions.has(sessionId)) return undefined;
+		this.dirtySessions.delete(sessionId);
+		const hashes = this.sessionHashes.get(sessionId);
+		if (!hashes || hashes.size === 0) return { version: 1, entries: {} };
+		const entries: Record<string, string> = {};
+		for (const hash of hashes) {
+			const fileId = this.fileIdByHash.get(hash);
+			if (fileId) entries[hash] = fileId;
+		}
+		return { version: 1, entries };
+	}
+
+	evictFileIdsMatching(errorText: string, sessionId?: string): number {
+		if (!errorText) return 0;
+		let evicted = 0;
+		for (const [hash, fileId] of [...this.fileIdByHash.entries()]) {
+			if (errorText.includes(fileId)) {
+				this.fileIdByHash.delete(hash);
+				for (const [sid, hashes] of this.sessionHashes.entries()) {
+					if (hashes.delete(hash)) this.dirtySessions.add(sid);
+				}
+				if (sessionId) this.dirtySessions.add(sessionId);
+				evicted++;
+			}
+		}
+		return evicted;
+	}
+
+	reset(sessionId?: string): void {
+		if (!sessionId) {
+			this.fileIdByHash.clear();
+			this.sessionHashes.clear();
+			this.dirtySessions.clear();
+			return;
+		}
+		const hashes = this.sessionHashes.get(sessionId);
+		if (hashes) {
+			for (const hash of hashes) this.fileIdByHash.delete(hash);
+			this.sessionHashes.delete(sessionId);
+		}
+		this.dirtySessions.delete(sessionId);
 	}
 
 	async offloadPayloadImages(
@@ -108,8 +211,9 @@ export class FilesApiImageOffloader {
 		requestUrl: string,
 		headers: Headers,
 		fetchImpl: FetchFunction,
+		scopeKey?: string,
 	): Promise<OffloadImagesResult> {
-		if (!rawBody.includes('"base64"')) {
+		if (!BASE64_TYPE_RE.test(rawBody)) {
 			return { body: rawBody, offloadedCount: 0, bytesSaved: 0 };
 		}
 
@@ -131,6 +235,20 @@ export class FilesApiImageOffloader {
 			hash: string;
 		}> = [];
 
+		const rawAuth =
+			headers.get("authorization") ?? headers.get("x-api-key") ?? "";
+		const effectiveScope =
+			scopeKey ||
+			(rawAuth.includes("sk-ant-oat")
+				? (headers.get("x-claude-code-session-id") ??
+					headers.get("x-session-id") ??
+					rawAuth)
+				: rawAuth);
+		const authScope = createHash("sha256")
+			.update(effectiveScope)
+			.digest("hex")
+			.slice(0, 12);
+
 		const visitContent = (content: unknown) => {
 			if (!Array.isArray(content)) return;
 			for (const block of content) {
@@ -146,6 +264,8 @@ export class FilesApiImageOffloader {
 					const rawBytes = Math.floor((data.length * 3) / 4);
 					if (rawBytes >= this.minBytes) {
 						const hash = createHash("sha256")
+							.update(authScope)
+							.update("\0")
 							.update(block.source.media_type)
 							.update("\0")
 							.update(data)
@@ -198,11 +318,7 @@ export class FilesApiImageOffloader {
 						const json = (await res.json()) as { id?: unknown };
 						if (typeof json.id === "string" && json.id.length > 0) {
 							fileId = json.id;
-							if (this.fileIdByHash.size >= MAX_CACHED_FILE_IDS) {
-								const oldest = this.fileIdByHash.keys().next().value;
-								if (oldest !== undefined) this.fileIdByHash.delete(oldest);
-							}
-							this.fileIdByHash.set(target.hash, fileId);
+							this.recordMapping(target.hash, fileId, scopeKey);
 						}
 					}
 				} catch {
@@ -239,6 +355,6 @@ export class FilesApiImageOffloader {
 	}
 
 	clear(): void {
-		this.fileIdByHash.clear();
+		this.reset();
 	}
 }

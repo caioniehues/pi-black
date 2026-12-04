@@ -1,11 +1,6 @@
 import { createHash } from "node:crypto";
 import type { WarmPingSnapshot } from "./cache-optimizer.ts";
-
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isObject, type JsonObject, stripCacheControl } from "./utils.ts";
 
 export const MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4;
 export const HAIKU_LONG_CONTEXT_WARNING_TOKENS = 85_000;
@@ -144,17 +139,6 @@ function sha256Short(value: unknown): string {
 		.slice(0, 16);
 }
 
-function stripVolatileCacheControl(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(stripVolatileCacheControl);
-	if (!isObject(value)) return value;
-	const out: JsonObject = {};
-	for (const [key, entry] of Object.entries(value)) {
-		if (key === "cache_control") continue;
-		out[key] = stripVolatileCacheControl(entry);
-	}
-	return out;
-}
-
 function stableSystemPrefix(system: unknown): unknown {
 	if (!Array.isArray(system)) return system;
 	// Exclude system[0] when it is the per-request billing header (cc_version/cch).
@@ -165,7 +149,7 @@ function stableSystemPrefix(system: unknown): unknown {
 		first.text.startsWith("x-anthropic-billing-header: ")
 			? system.slice(1)
 			: system;
-	return stripVolatileCacheControl(rest);
+	return stripCacheControl(rest);
 }
 
 /**
@@ -183,12 +167,12 @@ export class PrefixDriftTracker {
 		const next: PrefixSnapshot = {
 			model: sha256Short(payload.model),
 			system: sha256Short(stableSystemPrefix(payload.system)),
-			tools: sha256Short(stripVolatileCacheControl(payload.tools)),
+			tools: sha256Short(stripCacheControl(payload.tools)),
 			toolChoice: sha256Short(payload.tool_choice),
 			thinking: sha256Short(payload.thinking),
 			outputConfig: sha256Short(payload.output_config),
 			messageHashes: rawMessages.map((m) =>
-				sha256Short(stripVolatileCacheControl(m)),
+				sha256Short(stripCacheControl(m)),
 			),
 			turn: (this.sessions.get(sessionId)?.turn ?? 0) + 1,
 		};
@@ -515,13 +499,87 @@ export class PiBlackTelemetry {
 	private usageTurns = 0;
 	private readonly haikuWarnedSessions = new Set<string>();
 	private readonly warmPingPins = new Map<string, WarmPingSnapshot>();
+	private readonly sticky1hSessions = new Set<string>();
+	private readonly sessionTiming = new Map<
+		string,
+		{
+			lastResponseAt?: number;
+			previousResponseAt?: number;
+			lastCacheTtlMs: number;
+			lastTurnPromptTokens: number;
+			recentGapsMs: number[];
+			turnHadDrift: boolean;
+			lastDrift?: PrefixDriftReport;
+			pendingDriftAlert?: PrefixDriftReport;
+			pendingCompaction: boolean;
+		}
+	>();
 	private readonly driftTracker = new PrefixDriftTracker();
+
+	private getOrCreateSessionTiming(sessionId: string) {
+		let state = this.sessionTiming.get(sessionId);
+		if (!state) {
+			state = {
+				lastCacheTtlMs: 5 * 60 * 1000,
+				lastTurnPromptTokens: 0,
+				recentGapsMs: [],
+				turnHadDrift: false,
+				pendingCompaction: false,
+			};
+			this.sessionTiming.set(sessionId, state);
+		}
+		return state;
+	}
+
+	getSessionMaxRecentGapMs(sessionId: string | undefined): number | undefined {
+		if (!sessionId) return undefined;
+		const gaps = this.sessionTiming.get(sessionId)?.recentGapsMs;
+		if (!gaps || gaps.length === 0) return undefined;
+		return Math.max(...gaps);
+	}
+
+	isMessageTtlSticky1h(sessionId: string | undefined): boolean {
+		return sessionId ? this.sticky1hSessions.has(sessionId) : false;
+	}
+
+	clearSticky1h(sessionId?: string): void {
+		if (sessionId) this.sticky1hSessions.delete(sessionId);
+		else this.sticky1hSessions.clear();
+	}
+
+	getSessionWarmth(sessionId: string | undefined): {
+		lastResponseAt?: number;
+		lastCacheTtlMs: number;
+	} {
+		if (sessionId) {
+			const state = this.sessionTiming.get(sessionId);
+			if (state) {
+				return {
+					...(state.lastResponseAt !== undefined
+						? { lastResponseAt: state.lastResponseAt }
+						: {}),
+					lastCacheTtlMs: state.lastCacheTtlMs,
+				};
+			}
+			// Only fall back to legacy global warmth when no session-scoped timings exist.
+			if (this.sessionTiming.size > 0) {
+				return { lastCacheTtlMs: 5 * 60 * 1000 };
+			}
+		}
+		return {
+			...(this.lastResponseAt !== undefined
+				? { lastResponseAt: this.lastResponseAt }
+				: {}),
+			lastCacheTtlMs: this.lastCacheTtlMs,
+		};
+	}
 
 	recordPayload(
 		sessionId: string | undefined,
 		payload: JsonObject,
 		meta?: {
 			effectiveMessageTtlMs?: number;
+			autoPromoted1h?: boolean;
 			effortDowngraded?: boolean;
 			breakpointsTrimmed?: number;
 			systemQuarantined?: boolean;
@@ -536,6 +594,13 @@ export class PiBlackTelemetry {
 		this.breakpointsTrimmed += trimmed;
 		if (meta?.effectiveMessageTtlMs !== undefined) {
 			this.lastCacheTtlMs = meta.effectiveMessageTtlMs;
+			if (sessionId) {
+				this.getOrCreateSessionTiming(sessionId).lastCacheTtlMs =
+					meta.effectiveMessageTtlMs;
+			}
+		}
+		if (sessionId && meta?.autoPromoted1h && !meta.isWarmPing) {
+			this.sticky1hSessions.add(sessionId);
 		}
 		if (meta?.effortDowngraded) {
 			this.effortDowngrades++;
@@ -548,6 +613,10 @@ export class PiBlackTelemetry {
 		}
 		this.lastPayloadAudit = auditAnthropicPayload(payload);
 		this.turnHadDrift = false;
+		const timing = sessionId
+			? this.getOrCreateSessionTiming(sessionId)
+			: undefined;
+		if (timing) timing.turnHadDrift = false;
 		if (sessionId && !meta?.isWarmPing) {
 			const drift = this.driftTracker.observe(sessionId, payload);
 			if (drift) {
@@ -555,6 +624,11 @@ export class PiBlackTelemetry {
 				this.lastDrift = drift;
 				this.pendingDriftAlert = drift;
 				this.turnHadDrift = true;
+				if (timing) {
+					timing.lastDrift = drift;
+					timing.pendingDriftAlert = drift;
+					timing.turnHadDrift = true;
+				}
 			}
 		}
 		return trimmed;
@@ -569,6 +643,14 @@ export class PiBlackTelemetry {
 		state: SessionWarmthState | undefined,
 	): void {
 		if (!state) return;
+		const timing = this.getOrCreateSessionTiming(sessionId);
+		if (
+			timing.lastResponseAt === undefined ||
+			state.lastResponseAt > timing.lastResponseAt
+		) {
+			timing.lastResponseAt = state.lastResponseAt;
+			timing.lastCacheTtlMs = state.lastCacheTtlMs;
+		}
 		if (
 			this.lastResponseAt === undefined ||
 			state.lastResponseAt > this.lastResponseAt
@@ -585,13 +667,14 @@ export class PiBlackTelemetry {
 	}
 
 	buildWarmthState(sessionId: string): SessionWarmthState | undefined {
-		if (this.lastResponseAt === undefined) return undefined;
+		const { lastResponseAt, lastCacheTtlMs } = this.getSessionWarmth(sessionId);
+		if (lastResponseAt === undefined) return undefined;
 		const pin = this.warmPingPins.get(sessionId);
 		const ratcheted = this.ratchetedSessions.has(sessionId);
 		return {
 			version: 1,
-			lastResponseAt: this.lastResponseAt,
-			lastCacheTtlMs: this.lastCacheTtlMs,
+			lastResponseAt,
+			lastCacheTtlMs,
 			...(pin ? { warmPingSnapshot: pin } : {}),
 			...(ratcheted ? { messageTtlRatcheted: true } : {}),
 		};
@@ -617,17 +700,44 @@ export class PiBlackTelemetry {
 		return true;
 	}
 
-	consumePendingDriftAlert(): PrefixDriftReport | undefined {
+	consumePendingDriftAlert(sessionId?: string): PrefixDriftReport | undefined {
+		if (sessionId) {
+			const timing = this.sessionTiming.get(sessionId);
+			if (timing) {
+				const alert = timing.pendingDriftAlert;
+				timing.pendingDriftAlert = undefined;
+				if (alert && this.pendingDriftAlert === alert) {
+					this.pendingDriftAlert = undefined;
+				}
+				return alert;
+			}
+			if (this.sessionTiming.size > 0) return undefined;
+		}
 		const alert = this.pendingDriftAlert;
 		this.pendingDriftAlert = undefined;
 		return alert;
 	}
 
-	recordResponse(status: number, headers: Headers, now = Date.now()): void {
+	recordResponse(
+		status: number,
+		headers: Headers,
+		now = Date.now(),
+		sessionId?: string,
+	): void {
 		this.requests++;
 		if (status >= 200 && status < 300) {
 			this.previousResponseAt = this.lastResponseAt;
 			this.lastResponseAt = now;
+			if (sessionId) {
+				const timing = this.getOrCreateSessionTiming(sessionId);
+				if (timing.lastResponseAt !== undefined) {
+					const gap = Math.max(0, now - timing.lastResponseAt);
+					timing.recentGapsMs.push(gap);
+					if (timing.recentGapsMs.length > 5) timing.recentGapsMs.shift();
+				}
+				timing.previousResponseAt = timing.lastResponseAt;
+				timing.lastResponseAt = now;
+			}
 		}
 		if (status === 429) this.rateLimitedResponses++;
 		const parsed = parseAnthropicRateLimitHeaders(headers, now);
@@ -659,8 +769,15 @@ export class PiBlackTelemetry {
 		this.cacheWriteTokens += cacheWrite;
 		this.cacheWrite1hTokens += cacheWrite1h;
 		this.cacheWrite5mTokens += cacheWrite5m;
-		const prevPrompt = this.lastTurnPromptTokens;
-		this.lastTurnPromptTokens = input + cacheRead + cacheWrite;
+		const timing = sessionId
+			? this.getOrCreateSessionTiming(sessionId)
+			: undefined;
+		const prevPrompt = timing
+			? timing.lastTurnPromptTokens
+			: this.lastTurnPromptTokens;
+		const nextPrompt = input + cacheRead + cacheWrite;
+		this.lastTurnPromptTokens = nextPrompt;
+		if (timing) timing.lastTurnPromptTokens = nextPrompt;
 
 		let classified: CacheMissForensics | undefined;
 		// Classify unexpected large cache writes on turns after the first.
@@ -670,27 +787,33 @@ export class PiBlackTelemetry {
 			prevPrompt > 0 &&
 			cacheRead < prevPrompt * 0.75
 		) {
-			const elapsed =
-				this.previousResponseAt !== undefined
-					? now - this.previousResponseAt
-					: 0;
-			if (this.pendingCompaction) {
+			const prevRespAt =
+				timing?.previousResponseAt !== undefined
+					? timing.previousResponseAt
+					: this.sessionTiming.size <= 1
+						? this.previousResponseAt
+						: undefined;
+			const sessionTtlMs = timing ? timing.lastCacheTtlMs : this.lastCacheTtlMs;
+			const elapsed = prevRespAt !== undefined ? now - prevRespAt : 0;
+			const sessionCompaction = timing
+				? timing.pendingCompaction
+				: this.pendingCompaction;
+			const sessionDrift = timing ? timing.turnHadDrift : this.turnHadDrift;
+			const sessionLastDrift = timing ? timing.lastDrift : this.lastDrift;
+			if (sessionCompaction) {
 				classified = { reason: "compaction", cacheWriteTokens: cacheWrite };
 			} else if (this.pendingMcpToolsChange) {
 				classified = {
 					reason: "mcp-tools-changed",
 					cacheWriteTokens: cacheWrite,
 				};
-			} else if (this.turnHadDrift && this.lastDrift) {
+			} else if (sessionDrift && sessionLastDrift) {
 				classified = {
 					reason: "prefix-drift",
 					cacheWriteTokens: cacheWrite,
-					detail: this.lastDrift.driftedFields.join(", "),
+					detail: sessionLastDrift.driftedFields.join(", "),
 				};
-			} else if (
-				this.previousResponseAt !== undefined &&
-				elapsed > this.lastCacheTtlMs
-			) {
+			} else if (prevRespAt !== undefined && elapsed > sessionTtlMs) {
 				classified = {
 					reason: "ttl-expired",
 					cacheWriteTokens: cacheWrite,
@@ -708,13 +831,14 @@ export class PiBlackTelemetry {
 			// ratchet this session's message TTL to 1h automatically.
 			if (
 				classified.reason === "ttl-expired" &&
-				this.lastCacheTtlMs <= 5 * 60 * 1000 &&
+				sessionTtlMs <= 5 * 60 * 1000 &&
 				sessionId
 			) {
 				this.ratchetMessageTtl(sessionId);
 			}
 		}
-		this.pendingCompaction = false;
+		if (timing) timing.pendingCompaction = false;
+		else this.pendingCompaction = false;
 		this.pendingMcpToolsChange = false;
 		return classified;
 	}
@@ -792,11 +916,18 @@ export class PiBlackTelemetry {
 		this.pendingMcpToolsChange = true;
 	}
 
-	recordCompaction(): void {
-		this.pendingCompaction = true;
+	recordCompaction(sessionId?: string): void {
+		if (sessionId) {
+			this.getOrCreateSessionTiming(sessionId).pendingCompaction = true;
+		} else {
+			this.pendingCompaction = true;
+		}
 	}
 
-	observedCachedTokens(): number {
+	observedCachedTokens(sessionId?: string): number {
+		if (sessionId) {
+			return this.sessionTiming.get(sessionId)?.lastTurnPromptTokens ?? 0;
+		}
 		return this.lastTurnPromptTokens;
 	}
 
@@ -816,6 +947,8 @@ export class PiBlackTelemetry {
 	clearSession(sessionId: string): void {
 		this.driftTracker.clear(sessionId);
 		this.warmPingPins.delete(sessionId);
+		this.sessionTiming.delete(sessionId);
+		this.sticky1hSessions.delete(sessionId);
 		this.haikuWarnedSessions.delete(sessionId);
 		this.ratchetedSessions.delete(sessionId);
 		this.headlessSessions.delete(sessionId);
@@ -868,8 +1001,10 @@ export class PiBlackTelemetry {
 	formatFooterStatus(
 		ttlMode: "auto" | "5m" | "1h",
 		now = Date.now(),
+		sessionId?: string,
 	): string | undefined {
 		const snap = this.snapshot();
+		const warmthState = this.getSessionWarmth(sessionId);
 		const parts: string[] = [];
 		if (snap.rateLimits?.fiveHourUtilization !== undefined) {
 			parts.push(
@@ -880,8 +1015,9 @@ export class PiBlackTelemetry {
 			snap.inputTokens + snap.cacheReadTokens + snap.cacheWriteTokens;
 		if (totalPrompt > 0) {
 			const hitPct = Math.round((snap.cacheReadTokens / totalPrompt) * 100);
-			if (snap.lastResponseAt !== undefined) {
-				const remaining = snap.lastCacheTtlMs - (now - snap.lastResponseAt);
+			if (warmthState.lastResponseAt !== undefined) {
+				const remaining =
+					warmthState.lastCacheTtlMs - (now - warmthState.lastResponseAt);
 				const warmth =
 					remaining > 0 ? formatDurationShort(remaining) : "cold";
 				parts.push(`cache:${hitPct}% (${warmth})`);

@@ -16,11 +16,18 @@ import {
 	FilesApiImageOffloader,
 	resolveFilesApiImagesEnabled,
 } from "./files-api.ts";
+import { SUMMARY_PROMPT } from "./prefix-cache.ts";
 import type { PrefixStabilizer } from "./prefix-stabilizer.ts";
 import {
 	enforceCacheControlBudget,
 	type PiBlackTelemetry,
 } from "./telemetry.ts";
+import {
+	AGENT_SDK_SYSTEM_PROMPT,
+	isObject,
+	type JsonObject,
+	LEGACY_PI_OAUTH_SYSTEM_PROMPT,
+} from "./utils.ts";
 
 export const CLAUDE_CODE_VERSION = "2.1.336";
 // Use interactive "cli" entrypoint rather than "sdk-cli": headless sdk-*
@@ -40,10 +47,7 @@ const PRIME64_2 = 0xc2b2ae3d27d4eb4fn;
 const PRIME64_3 = 0x165667b19e3779f9n;
 const PRIME64_4 = 0x85ebca77c2b2ae63n;
 const PRIME64_5 = 0x27d4eb2f165667c5n;
-const AGENT_SDK_SYSTEM_PROMPT =
-	"You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-const LEGACY_PI_OAUTH_SYSTEM_PROMPT =
-	"You are Claude Code, Anthropic's official CLI for Claude.";
+export { AGENT_SDK_SYSTEM_PROMPT, LEGACY_PI_OAUTH_SYSTEM_PROMPT };
 // Exact stock Pi / Shuvpi harness identity sentences (Pi <=1.4 and Pi 1.5+).
 const STOCK_HARNESS_IDENTITIES = [
 	"You are an expert coding assistant operating inside pi, a coding agent harness.",
@@ -105,14 +109,6 @@ export type ClaudeCodeIdentitySource =
 			| undefined
 			| Promise<ClaudeCodeIdentity | undefined>);
 
-interface JsonObject {
-	[key: string]: unknown;
-}
-
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function resolveClaudeCodeVersion(
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
@@ -156,12 +152,6 @@ export function resolveServerCompactTrigger(
 		return DEFAULT_SERVER_COMPACT_TRIGGER;
 	}
 	return Math.max(MIN_SERVER_COMPACT_TRIGGER, Math.floor(parsed));
-}
-
-export function resolveContextManagementEnabled(
-	env: NodeJS.ProcessEnv = process.env,
-): boolean {
-	return resolveContextManagementMode(env) !== "off";
 }
 
 export function resolveThinkingDisplayMode(
@@ -973,6 +963,7 @@ export function wrapSseResponseWithIdleTimeout(
 				`Pi Black aborted stalled Anthropic SSE stream after ${Math.round(timeoutMs / 1000)}s with no data`,
 			);
 			const chunkPromise = reader.read();
+			void chunkPromise.catch(() => {});
 			const timeoutPromise = new Promise<never>((_resolve, reject) => {
 				timer = setTimeout(() => {
 					timedOut = true;
@@ -1016,21 +1007,69 @@ export function wrapSseResponseWithIdleTimeout(
 	});
 }
 
+export const SERVER_COMPACTION_ENTRY_TYPE = "pi-black:server-compaction";
+
 interface CapturedCompactionRecord {
 	compactionContent: string;
 	assistantTextKey: string;
 }
 
-function assistantTextFingerprint(content: unknown): string {
+export interface PersistedServerCompactionState {
+	version: 1;
+	records: CapturedCompactionRecord[];
+}
+
+export function readServerCompactionState(
+	branch: readonly unknown[],
+): PersistedServerCompactionState | undefined {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i] as
+			| { type?: string; customType?: string; data?: unknown }
+			| undefined;
+		if (
+			entry?.type !== "custom" ||
+			entry.customType !== SERVER_COMPACTION_ENTRY_TYPE ||
+			!isObject(entry.data) ||
+			entry.data.version !== 1 ||
+			!Array.isArray(entry.data.records)
+		) {
+			continue;
+		}
+		const records: CapturedCompactionRecord[] = [];
+		for (const item of entry.data.records) {
+			if (
+				isObject(item) &&
+				typeof item.compactionContent === "string" &&
+				item.compactionContent.length > 0 &&
+				typeof item.assistantTextKey === "string"
+			) {
+				records.push({
+					compactionContent: item.compactionContent,
+					assistantTextKey: item.assistantTextKey,
+				});
+			}
+		}
+		return { version: 1, records };
+	}
+	return undefined;
+}
+
+function assistantMessageFingerprint(content: unknown): string {
 	if (typeof content === "string") return content.trim().slice(0, 160);
 	if (!Array.isArray(content)) return "";
 	const texts: string[] = [];
+	const toolUseIds: string[] = [];
 	for (const block of content) {
-		if (isObject(block) && block.type === "text" && typeof block.text === "string") {
+		if (!isObject(block)) continue;
+		if (block.type === "text" && typeof block.text === "string") {
 			texts.push(block.text);
+		} else if (block.type === "tool_use" && typeof block.id === "string") {
+			toolUseIds.push(block.id);
 		}
 	}
-	return texts.join("\n").trim().slice(0, 160);
+	const textKey = texts.join("").trim().slice(0, 160);
+	if (textKey) return textKey;
+	return toolUseIds.length > 0 ? `tool:${toolUseIds.join(",")}` : "";
 }
 
 /**
@@ -1044,6 +1083,7 @@ export class ServerCompactionStore {
 		string,
 		CapturedCompactionRecord[]
 	>();
+	private readonly dirtySessions = new Set<string>();
 
 	record(
 		sessionId: string,
@@ -1055,13 +1095,36 @@ export class ServerCompactionStore {
 		if (!list.some((r) => r.compactionContent === compactionContent)) {
 			list.push({ compactionContent, assistantTextKey });
 			this.recordsBySession.set(sessionId, list);
+			this.dirtySessions.add(sessionId);
 		}
+	}
+
+	restoreState(
+		sessionId: string | undefined,
+		state: PersistedServerCompactionState | undefined,
+	): void {
+		if (!sessionId || !state) return;
+		this.recordsBySession.set(
+			sessionId,
+			state.records.map((r) => ({ ...r })),
+		);
+		this.dirtySessions.delete(sessionId);
+	}
+
+	consumeDirtyState(
+		sessionId: string | undefined,
+	): PersistedServerCompactionState | undefined {
+		if (!sessionId || !this.dirtySessions.has(sessionId)) return undefined;
+		this.dirtySessions.delete(sessionId);
+		const records = this.recordsBySession.get(sessionId) ?? [];
+		return { version: 1, records: records.map((r) => ({ ...r })) };
 	}
 
 	injectCompactionBlocks(sessionId: string, messages: unknown[]): unknown[] {
 		const records = this.recordsBySession.get(sessionId);
 		if (!records || records.length === 0) return messages;
 
+		const usedRecordIndices = new Set<number>();
 		let changed = false;
 		const next = messages.map((msg) => {
 			if (!isObject(msg) || msg.role !== "assistant") return msg;
@@ -1071,15 +1134,36 @@ export class ServerCompactionStore {
 					? [{ type: "text", text: msg.content }]
 					: undefined;
 			if (!contentArr) return msg;
-			if (contentArr.some((b) => isObject(b) && b.type === "compaction")) {
+			const existingCompaction = contentArr.find(
+				(b) => isObject(b) && b.type === "compaction",
+			);
+			if (existingCompaction) {
+				const existingContent =
+					isObject(existingCompaction) &&
+					typeof existingCompaction.content === "string"
+						? existingCompaction.content
+						: undefined;
+				if (existingContent) {
+					const idx = records.findIndex(
+						(r, i) =>
+							!usedRecordIndices.has(i) &&
+							r.compactionContent === existingContent,
+					);
+					if (idx >= 0) usedRecordIndices.add(idx);
+				}
 				return msg;
 			}
-			const fp = assistantTextFingerprint(contentArr);
+			const fp = assistantMessageFingerprint(contentArr);
 			if (!fp) return msg;
-			const match = records.find(
-				(r) => r.assistantTextKey.length > 0 && r.assistantTextKey === fp,
+			const matchIdx = records.findIndex(
+				(r, idx) =>
+					!usedRecordIndices.has(idx) &&
+					r.assistantTextKey.length > 0 &&
+					r.assistantTextKey === fp,
 			);
-			if (!match) return msg;
+			if (matchIdx < 0) return msg;
+			usedRecordIndices.add(matchIdx);
+			const match = records[matchIdx];
 			changed = true;
 			return {
 				...msg,
@@ -1122,6 +1206,7 @@ export class ServerCompactionStore {
 		let compactionIndex = -1;
 		let compactionText = "";
 		let assistantText = "";
+		const toolUseIds: string[] = [];
 
 		try {
 			while (true) {
@@ -1152,6 +1237,11 @@ export class ServerCompactionStore {
 								typeof evt.content_block.content === "string"
 									? evt.content_block.content
 									: "";
+						} else if (
+							evt.content_block.type === "tool_use" &&
+							typeof evt.content_block.id === "string"
+						) {
+							toolUseIds.push(evt.content_block.id);
 						}
 					} else if (evt.type === "content_block_delta" && isObject(evt.delta)) {
 						if (
@@ -1171,11 +1261,10 @@ export class ServerCompactionStore {
 				}
 			}
 			if (compactionText.length > 0) {
-				this.record(
-					sessionId,
-					compactionText,
-					assistantText.trim().slice(0, 160),
-				);
+				const key =
+					assistantText.trim().slice(0, 160) ||
+					(toolUseIds.length > 0 ? `tool:${toolUseIds.join(",")}` : "");
+				this.record(sessionId, compactionText, key);
 			}
 		} finally {
 			reader.releaseLock();
@@ -1185,14 +1274,16 @@ export class ServerCompactionStore {
 	reset(sessionId?: string): void {
 		if (sessionId) {
 			this.recordsBySession.delete(sessionId);
+			this.dirtySessions.delete(sessionId);
 		} else {
 			this.recordsBySession.clear();
+			this.dirtySessions.clear();
 		}
 	}
 }
 
 export const sharedCompactionStore = new ServerCompactionStore();
-const sharedFilesOffloader = new FilesApiImageOffloader();
+export const sharedFilesOffloader = new FilesApiImageOffloader();
 
 export interface ClaudeCodeFetchOptions {
 	onResponse?: (response: Response) => void;
@@ -1233,7 +1324,18 @@ export function createClaudeCodeFetch(
 			(headers.get("anthropic-beta") ?? "").includes(COMPACT_BETA) ||
 			resolveContextManagementMode() === "compact";
 		const compactionStore = opts.compactionStore ?? sharedCompactionStore;
-		const finish = (response: Response) => {
+		const finish = async (response: Response, hadOffloadedImages: boolean) => {
+			if (
+				hadOffloadedImages &&
+				(response.status === 400 || response.status === 404)
+			) {
+				try {
+					const errText = await response.clone().text();
+					offloader.evictFileIdsMatching(errText, opts.sessionId);
+				} catch {
+					// Best-effort eviction; never mask the upstream response.
+				}
+			}
 			opts.onResponse?.(response);
 			const guarded = wrapSseResponseWithIdleTimeout(
 				response,
@@ -1255,37 +1357,44 @@ export function createClaudeCodeFetch(
 			opts.filesApiImages ?? resolveFilesApiImagesEnabled();
 		const offloader = opts.filesOffloader ?? sharedFilesOffloader;
 
-		const prepareBody = async (rawBody: string): Promise<string> => {
+		const prepareBody = async (
+			rawBody: string,
+		): Promise<{ body: string; offloadedCount: number }> => {
 			let body = rawBody;
+			let offloadedCount = 0;
 			if (offloadEnabled) {
 				const offloaded = await offloader.offloadPayloadImages(
 					body,
 					requestUrl,
 					headers,
 					fetchImplementation,
+					opts.sessionId,
 				);
 				body = offloaded.body;
+				offloadedCount = offloaded.offloadedCount;
 			}
-			return patchClaudeCodeCch(body);
+			return { body: patchClaudeCodeCch(body), offloadedCount };
 		};
 
 		const decodedBody = decodeRequestBody(init?.body);
 		if (decodedBody !== undefined) {
+			const prepared = await prepareBody(decodedBody);
 			const response = await fetchImplementation(input, {
 				...init,
 				headers,
-				body: await prepareBody(decodedBody),
+				body: prepared.body,
 			});
-			return finish(response);
+			return await finish(response, prepared.offloadedCount > 0);
 		}
 		if (input instanceof Request) {
 			const body = await input.clone().text();
+			const prepared = await prepareBody(body);
 			const request = new Request(input, {
 				headers,
-				body: await prepareBody(body),
+				body: prepared.body,
 			});
 			const response = await fetchImplementation(request);
-			return finish(response);
+			return await finish(response, prepared.offloadedCount > 0);
 		}
 		throw new Error(
 			"Pi Black OAuth request body is not available for cch patching",
@@ -1338,6 +1447,15 @@ export function isAnthropicOAuthToken(apiKey: string | undefined): boolean {
 	return apiKey?.includes("sk-ant-oat") === true;
 }
 
+function isPrefixCacheSummaryPayload(payload: JsonObject): boolean {
+	if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
+		return false;
+	}
+	const last = payload.messages[payload.messages.length - 1];
+	if (!isObject(last) || last.role !== "user") return false;
+	return extractPromptText(last.content).startsWith(SUMMARY_PROMPT);
+}
+
 export function mergeClaudeCodeOptions<T extends StreamOptions>(
 	options: T,
 	context: Context,
@@ -1359,7 +1477,13 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 		fetch: createClaudeCodeFetch(transport, {
 			sessionId: effectiveSessionId,
 			onResponse: telemetry
-				? (response) => telemetry.recordResponse(response.status, response.headers)
+				? (response) =>
+						telemetry.recordResponse(
+							response.status,
+							response.headers,
+							Date.now(),
+							effectiveSessionId,
+						)
 				: undefined,
 			onStreamStall: telemetry
 				? () => telemetry.recordStreamStallAborted()
@@ -1377,8 +1501,9 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 				? stabilizer.stabilize(effectiveSessionId, transformed)
 				: { payload: transformed, quarantined: false, deltaLines: 0 };
 			const isWarmPing = stabilized.payload.max_tokens === 1;
+			const isSummaryRequest = isPrefixCacheSummaryPayload(stabilized.payload);
 			const optimized = optimizeAnthropicPayload(stabilized.payload, {
-				observedCachedTokens: telemetry?.observedCachedTokens(),
+				observedCachedTokens: telemetry?.observedCachedTokens(effectiveSessionId),
 				fiveHourUtilization:
 					telemetry?.snapshot().rateLimits?.fiveHourUtilization,
 				warmPingPin: isWarmPing
@@ -1386,15 +1511,18 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 					: undefined,
 				ratchetMessageTtl:
 					telemetry?.isMessageTtlRatcheted(effectiveSessionId),
+				stickyMessage1h: telemetry?.isMessageTtlSticky1h(effectiveSessionId),
+				maxRecentGapMs: telemetry?.getSessionMaxRecentGapMs(effectiveSessionId),
 				headlessThrift: telemetry?.isSessionHeadless(effectiveSessionId),
 			});
 			telemetry?.recordPayload(effectiveSessionId, optimized.payload, {
 				effectiveMessageTtlMs: optimized.effectiveMessageTtlMs,
+				autoPromoted1h: optimized.autoPromoted1h,
 				effortDowngraded: optimized.effortDowngraded,
 				breakpointsTrimmed: optimized.breakpointsTrimmed,
 				systemQuarantined: stabilized.quarantined,
 				warmPingSnapshot: optimized.warmPingSnapshot,
-				isWarmPing,
+				isWarmPing: isWarmPing || isSummaryRequest,
 			});
 			return optimized.payload;
 		},

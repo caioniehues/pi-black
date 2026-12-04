@@ -17,6 +17,12 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import {
+	isDisabledFlag,
+	isEnabledFlag,
+	isObject,
+	type JsonObject,
+} from "./utils.ts";
 
 export interface PrefixCacheConfig {
 	enabled: boolean;
@@ -98,12 +104,6 @@ Keep each section concise: aim for about 1,000-1,500 words in total and drop det
 
 const SUMMARY_STARTED_RE = /^\s*##\s+Goal\b/mu;
 
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export class PrefixChangedError extends Error {}
 export class SummaryError extends Error {}
 
@@ -163,12 +163,8 @@ function readConfigLayer(path: string): Partial<PrefixCacheConfig> | undefined {
 }
 
 function parseEnvToggle(value: string | undefined): boolean | undefined {
-	if (!value) return undefined;
-	const normalized = value.trim().toLowerCase();
-	if (normalized === "1" || normalized === "true" || normalized === "yes")
-		return true;
-	if (normalized === "0" || normalized === "false" || normalized === "no")
-		return false;
+	if (isEnabledFlag(value)) return true;
+	if (isDisabledFlag(value)) return false;
 	return undefined;
 }
 
@@ -650,9 +646,15 @@ export function registerAnthropicPrefixCacheCompaction(
 		try {
 			const dir = captureDir();
 			for (const entry of readdirSync(dir)) {
+				if (!entry.endsWith(".json") || entry === "stats.json") continue;
 				const full = join(dir, entry);
-				if (Date.now() - statSync(full).mtimeMs > CAPTURE_TTL_MS) {
-					unlinkSync(full);
+				try {
+					const st = statSync(full);
+					if (st.isFile() && Date.now() - st.mtimeMs > CAPTURE_TTL_MS) {
+						unlinkSync(full);
+					}
+				} catch {
+					// Best-effort per-file cleanup.
 				}
 			}
 		} catch {

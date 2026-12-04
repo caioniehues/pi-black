@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import piBlack from "../extensions/pi-black.ts";
 import {
 	CONTEXT_MANAGEMENT_BETA,
-	resolveContextManagementEnabled,
+	resolveContextManagementMode,
 	toClaudeCodeToolName,
 	transformClaudeCodePayload,
 } from "../src/claude-code-protocol.ts";
@@ -182,10 +182,10 @@ describe("prefix-cache breakpoint guard, drift detector, and telemetry", () => {
 	});
 
 	it("supports default cc and aggressive context_management parity and 2.1.336 tool name mapping", async () => {
-		expect(resolveContextManagementEnabled({})).toBe(true);
+		expect(resolveContextManagementMode({})).toBe("cc");
 		expect(
-			resolveContextManagementEnabled({ PI_BLACK_CONTEXT_MANAGEMENT: "0" }),
-		).toBe(false);
+			resolveContextManagementMode({ PI_BLACK_CONTEXT_MANAGEMENT: "0" }),
+		).toBe("off");
 		expect(toClaudeCodeToolName("agent")).toBe("Agent");
 		expect(toClaudeCodeToolName("schedulewakeup")).toBe("ScheduleWakeup");
 		expect(toClaudeCodeToolName("toolsearch")).toBe("ToolSearch");

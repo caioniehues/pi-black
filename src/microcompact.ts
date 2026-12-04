@@ -16,6 +16,7 @@ import {
 	type PiBlackTelemetry,
 	readWarmthState,
 } from "./telemetry.ts";
+import { isDisabledFlag, isObject as isRecord } from "./utils.ts";
 
 export const DEFAULT_WARM_BREAKEVEN_MIN_TOKENS = 40_000;
 
@@ -84,20 +85,6 @@ interface AgentMessageLike {
 	content?: unknown;
 	nestedCalls?: { calls?: NestedCallLike[] };
 	[key: string]: unknown;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isDisabledFlag(value: string | undefined): boolean {
-	const normalized = value?.trim().toLowerCase();
-	return (
-		normalized === "0" ||
-		normalized === "false" ||
-		normalized === "no" ||
-		normalized === "off"
-	);
 }
 
 export function resolveMicrocompactEnabled(
@@ -399,6 +386,75 @@ export interface MicrocompactOptions {
 	minChars?: number;
 	evictColdImages?: boolean;
 	keepRecentImages?: number;
+	/** Only evict messages at or after this index (used for suffix-only warm sweeps). */
+	minIndex?: number;
+	/** In warm mode, preserve unmodified file reads (evict superseded reads, errors, images, and bash/codemode first). */
+	preserveUnmodifiedReads?: boolean;
+}
+
+export interface WarmBreakevenEvaluation {
+	worthIt: boolean;
+	earliestEditIndex: number;
+	suffixTokensAfterEdit: number;
+	estimatedSavings: number;
+	estimatedRewriteCost: number;
+	netGain: number;
+}
+
+const DEFAULT_WARM_EXPECTED_REMAINING_TURNS = 25;
+
+function estimateMessageTokens(msg: AgentMessageLike): number {
+	let tokens = Math.ceil(measureMessageTextChars(msg.content) / 4);
+	if (Array.isArray(msg.content)) {
+		for (const block of msg.content as ContentBlockLike[]) {
+			if (isRecord(block) && block.type === "image") {
+				tokens += estimateImageTokens(block);
+			}
+		}
+	}
+	return tokens;
+}
+
+/**
+ * Evaluates whether a warm microcompact sweep pays back its cache-rewrite cost:
+ * `reclaimedTokens * expectedRemainingTurns * 0.1 > suffixTokensAfterEdit * (writeMultiplier - 0.1)`.
+ */
+export function evaluateWarmBreakeven<T extends AgentMessageLike>(
+	originalMessages: readonly T[],
+	result: MicrocompactResult<T>,
+	options: {
+		ttlMs?: number;
+		expectedRemainingTurns?: number;
+		minReclaimTokens?: number;
+	} = {},
+): WarmBreakevenEvaluation {
+	let earliestEditIndex = originalMessages.length;
+	for (let i = 0; i < originalMessages.length; i++) {
+		if (originalMessages[i] !== result.messages[i]) {
+			earliestEditIndex = i;
+			break;
+		}
+	}
+	let suffixTokensAfterEdit = 0;
+	for (let i = earliestEditIndex; i < result.messages.length; i++) {
+		suffixTokensAfterEdit += estimateMessageTokens(result.messages[i]);
+	}
+	const writeMultiplier =
+		(options.ttlMs ?? DEFAULT_TTL_FALLBACK_MS) >= 60 * 60 * 1000 ? 2.0 : 1.25;
+	const expectedTurns =
+		options.expectedRemainingTurns ?? DEFAULT_WARM_EXPECTED_REMAINING_TURNS;
+	const estimatedSavings = result.estimatedTokensSaved * expectedTurns * 0.1;
+	const estimatedRewriteCost = suffixTokensAfterEdit * (writeMultiplier - 0.1);
+	const netGain = estimatedSavings - estimatedRewriteCost;
+	const minFloor = options.minReclaimTokens ?? 0;
+	return {
+		worthIt: result.estimatedTokensSaved >= minFloor && netGain > 0,
+		earliestEditIndex,
+		suffixTokensAfterEdit,
+		estimatedSavings,
+		estimatedRewriteCost,
+		netGain,
+	};
 }
 
 export interface MicrocompactClearedEntry {
@@ -526,6 +582,8 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	const evictImages = options.evictColdImages ?? true;
 	const keepRecentImages =
 		options.keepRecentImages ?? DEFAULT_KEEP_RECENT_IMAGES;
+	const minIndex = options.minIndex ?? 0;
+	const preserveUnmodifiedReads = options.preserveUnmodifiedReads ?? false;
 
 	const callMeta = new Map<
 		string,
@@ -609,7 +667,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	let charsSaved = 0;
 
 	const next = messages.map((msg, index) => {
-		if (msg.role !== "toolResult") return msg;
+		if (index < minIndex || msg.role !== "toolResult") return msg;
 
 		// Evict old tool-generated base64 images beyond the recent image window.
 		if (
@@ -666,6 +724,15 @@ export function microcompactMessages<T extends AgentMessageLike>(
 			Boolean(meta?.filePath) &&
 			isFileReadTool(name) &&
 			(latestTouchByPath.get(meta?.filePath ?? "") ?? -1) > index;
+
+		if (
+			preserveUnmodifiedReads &&
+			isFileReadTool(name) &&
+			!isSupersededRead &&
+			!msg.isError
+		) {
+			return msg;
+		}
 
 		const threshold = isSupersededRead
 			? SUPERSEDED_MIN_CHARS
@@ -886,14 +953,25 @@ export function registerMicrocompact(
 		// Never record them as "in context", dedup them, or spill/sanitize them.
 		if (toolEvent.parentToolCallId) return;
 
+		const pending =
+			typeof toolEvent.toolCallId === "string"
+				? pendingReads.get(toolEvent.toolCallId)
+				: undefined;
+		if (typeof toolEvent.toolCallId === "string") {
+			pendingReads.delete(toolEvent.toolCallId);
+		}
+
 		// 0. Ingestion-time byte-identical image deduplication (0% cache invalidation).
-		// Applies to ALL tools (Read, codemode, etc.) when aggressive server clearing is off.
+		// Skip when server-side clearing/compaction (`aggressive` or `compact`) is active
+		// because Anthropic's server may have already dropped the earlier image.
+		const cmMode = resolveContextManagementMode(env);
+		const serverMayDropHistory = cmMode === "aggressive" || cmMode === "compact";
 		let contentAfterImageDedup = toolEvent.content;
 		let imageDedupChanged = false;
 		if (
 			!toolEvent.isError &&
 			resolveDedupImagesEnabled(env) &&
-			resolveContextManagementMode(env) !== "aggressive" &&
+			!serverMayDropHistory &&
 			Array.isArray(toolEvent.content) &&
 			hasImageBlock(toolEvent.content)
 		) {
@@ -933,25 +1011,18 @@ export function registerMicrocompact(
 		}
 
 		// 1. Byte-exact & subset-range duplicate `read` short-circuiting (zero stale-data risk).
-		// Skip when server-side `clear_tool_uses_20250919` (`aggressive`) is active
-		// because the server may have already cleared the earlier read.
+		// Skip when server-side clearing/compaction (`aggressive` or `compact`) is active
+		// because the server may have already dropped the earlier read.
 		if (
 			isRead &&
 			!toolEvent.isError &&
 			resolveDedupReadsEnabled(env) &&
-			resolveContextManagementMode(env) !== "aggressive" &&
+			!serverMayDropHistory &&
 			Array.isArray(contentAfterImageDedup) &&
 			contentAfterImageDedup.every(
 				(b) => isRecord(b) && b.type === "text" && typeof b.text === "string",
 			)
 		) {
-			const pending =
-				typeof toolEvent.toolCallId === "string"
-					? pendingReads.get(toolEvent.toolCallId)
-					: undefined;
-			if (typeof toolEvent.toolCallId === "string") {
-				pendingReads.delete(toolEvent.toolCallId);
-			}
 			const fallbackKey = isRecord(toolEvent.input)
 				? readDedupeKey(toolEvent.input)
 				: undefined;
@@ -1107,15 +1178,15 @@ export function registerMicrocompact(
 		const messages = replayed.messages;
 
 		const persistedWarmth = readWarmthState(branch);
-		const snap = telemetry?.snapshot();
+		const memWarmth = telemetry?.getSessionWarmth(sessionId);
 		const effectiveLastAt =
-			snap?.lastResponseAt !== undefined &&
+			memWarmth?.lastResponseAt !== undefined &&
 			persistedWarmth?.lastResponseAt !== undefined
-				? Math.max(snap.lastResponseAt, persistedWarmth.lastResponseAt)
-				: (snap?.lastResponseAt ?? persistedWarmth?.lastResponseAt);
+				? Math.max(memWarmth.lastResponseAt, persistedWarmth.lastResponseAt)
+				: (memWarmth?.lastResponseAt ?? persistedWarmth?.lastResponseAt);
 		const effectiveTtlMs =
-			snap?.lastResponseAt !== undefined
-				? snap.lastCacheTtlMs
+			memWarmth?.lastResponseAt !== undefined
+				? memWarmth.lastCacheTtlMs
 				: (persistedWarmth?.lastCacheTtlMs ?? DEFAULT_TTL_FALLBACK_MS);
 
 		const isFirstSighting = !seenSessions.has(sessionId);
@@ -1143,21 +1214,48 @@ export function registerMicrocompact(
 		const wasForcedOrCold = forceNext || cacheExpired || legacyResumeCold;
 		forceNext = false;
 
-		const result = microcompactMessages(messages, {
-			evictColdImages: resolveColdImageEvictionEnabled(env),
-		});
-		if (!result) {
-			return replayed.applied > 0
-				? { messages: messages as typeof event.messages }
-				: undefined;
+		const evictColdImages = resolveColdImageEvictionEnabled(env);
+		let result: MicrocompactResult<AgentMessageLike> | undefined;
+		if (wasForcedOrCold) {
+			result = microcompactMessages(messages, { evictColdImages });
+		} else {
+			// Warm breakeven mode: compare a suffix-only sweep (keeping the older
+			// cached prefix untouched) and a value-scored full sweep, picking the
+			// best positive net-gain option.
+			const minFloor = env.PI_BLACK_WARM_MIN_RECLAIM_TOKENS?.trim()
+				? resolveWarmMinReclaimTokens(env)
+				: 8_000;
+			const candidates: Array<MicrocompactResult<AgentMessageLike>> = [];
+			const suffixStart = Math.floor(messages.length / 2);
+			if (suffixStart > 0) {
+				const suffixSweep = microcompactMessages(messages, {
+					evictColdImages,
+					minIndex: suffixStart,
+					preserveUnmodifiedReads: true,
+				});
+				if (suffixSweep) candidates.push(suffixSweep);
+			}
+			const valueFull = microcompactMessages(messages, {
+				evictColdImages,
+				preserveUnmodifiedReads: true,
+			});
+			if (valueFull) candidates.push(valueFull);
+			const full = microcompactMessages(messages, { evictColdImages });
+			if (full) candidates.push(full);
+
+			let bestNet = 0;
+			for (const candidate of candidates) {
+				const evalRes = evaluateWarmBreakeven(messages, candidate, {
+					ttlMs: effectiveTtlMs,
+					minReclaimTokens: minFloor,
+				});
+				if (evalRes.worthIt && evalRes.netGain > bestNet) {
+					bestNet = evalRes.netGain;
+					result = candidate;
+				}
+			}
 		}
-		// In warm breakeven mode, only trigger a warm cache write when reclaimed
-		// tokens exceed the break-even threshold (default 40k tokens).
-		if (
-			!wasForcedOrCold &&
-			allowWarmBreakeven &&
-			result.estimatedTokensSaved < resolveWarmMinReclaimTokens(env)
-		) {
+		if (!result) {
 			return replayed.applied > 0
 				? { messages: messages as typeof event.messages }
 				: undefined;

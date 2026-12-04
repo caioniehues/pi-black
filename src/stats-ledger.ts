@@ -8,6 +8,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { CacheMissReason } from "./telemetry.ts";
+import { isDisabledFlag } from "./utils.ts";
 
 export interface DailyStatsBucket {
 	requests: number;
@@ -54,16 +55,6 @@ function emptyBucket(): DailyStatsBucket {
 	};
 }
 
-function isDisabledFlag(value: string | undefined): boolean {
-	const normalized = value?.trim().toLowerCase();
-	return (
-		normalized === "0" ||
-		normalized === "false" ||
-		normalized === "no" ||
-		normalized === "off"
-	);
-}
-
 export function resolvePersistStatsEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -96,7 +87,6 @@ export function readStatsLedger(filePath: string): PersistentStatsLedger {
 		const days: Record<string, DailyStatsBucket> = {};
 		for (const [day, raw] of Object.entries(parsed.days)) {
 			if (!/^\d{4}-\d{2}-\d{2}$/u.test(day) || !raw) continue;
-			const base = emptyBucket();
 			days[day] = {
 				requests: Number(raw.requests) || 0,
 				inputTokens: Number(raw.inputTokens) || 0,
@@ -113,8 +103,6 @@ export function readStatsLedger(filePath: string): PersistentStatsLedger {
 					"server-evicted": Number(raw.missForensics?.["server-evicted"]) || 0,
 				},
 			};
-			// Ensure base type stays aligned.
-			void base;
 		}
 		return { version: 1, days };
 	} catch {
@@ -126,6 +114,7 @@ export function readStatsLedger(filePath: string): PersistentStatsLedger {
  * Atomically merges an anonymous numeric stats delta into the cross-session
  * ledger on disk. Never writes prompts, tokens, identifiers, or paths.
  */
+// shortcut: unlocked read-modify-write can drop a delta if two Pi processes end a turn in the same ms; switch to append-only JSONL if exact multi-terminal totals are needed
 export function recordStatsLedgerDelta(
 	filePath: string,
 	delta: StatsDelta,
@@ -205,6 +194,11 @@ function summarizeBucket(label: string, b: DailyStatsBucket): string {
 		.join(", ");
 	return [
 		`  ${label}: ${b.requests.toLocaleString()} req · cache hit ${hitPct} · ${mileage} mileage · ~${b.tokensSaved.toLocaleString()} tok saved`,
+		...(rawPrompt > 0
+			? [
+					`    tiers: read ${b.cacheReadTokens.toLocaleString()} · 5m-write ${b.cacheWrite5mTokens.toLocaleString()} · 1h-write ${b.cacheWrite1hTokens.toLocaleString()} · input ${b.inputTokens.toLocaleString()}`,
+				]
+			: []),
 		...(misses ? [`    misses: ${misses}`] : []),
 	].join("\n");
 }
