@@ -418,4 +418,121 @@ describe("Part C: PrefixStabilizer persistence, CacheWarmer idle cap, subset rea
 			}, ctx),
 		).toBeUndefined();
 	});
+
+	it("ignores nested codemode tool calls for image/read dedup and hygiene while keeping write invalidation", () => {
+		const { pi, emit } = createFakePi();
+		const telemetry = new PiBlackTelemetry();
+		registerMicrocompact(pi, telemetry, {});
+		const ctx = { sessionManager: { getSessionId: () => "nested-sess" } };
+
+		const png = makePngBase64(568, 644, 4_000);
+
+		// 1. Nested tools.read() on an image inside codemode must NOT register the hash
+		expect(
+			emit("tool_result", {
+				toolCallId: "cm1/1",
+				parentToolCallId: "cm1",
+				toolName: "read",
+				input: { path: "/tmp/screenshot.png" },
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", mimeType: "image/png", data: png },
+				],
+			}, ctx),
+		).toBeUndefined();
+
+		// Outer codemode returning the same image via image() MUST pass through untouched
+		expect(
+			emit("tool_result", {
+				toolCallId: "cm1",
+				toolName: "codemode",
+				content: [
+					{ type: "text", text: "[Image saved to /tmp/pi-codemode-abc.png]" },
+					{ type: "image", mimeType: "image/png", data: png },
+				],
+			}, ctx),
+		).toBeUndefined();
+
+		// A subsequent top-level duplicate read IS now deduped (since cm1 put it in context)
+		const dupImg = emit("tool_result", {
+			toolCallId: "r-dup",
+			toolName: "read",
+			input: { path: "/tmp/screenshot.png" },
+			content: [
+				{ type: "text", text: "Read image file [image/png]" },
+				{ type: "image", mimeType: "image/png", data: png },
+			],
+		}, ctx) as { content: Array<{ type: string; text?: string }> };
+		expect(dupImg).toBeDefined();
+		expect(dupImg.content[1].type).toBe("text");
+		expect(dupImg.content[1].text).toContain("Identical image to earlier codemode result");
+
+		// 2. Nested tools.read() on text must neither record nor collapse
+		const fileText = "const a = 1;\n".repeat(40);
+		emit("tool_call", {
+			toolCallId: "cm2/1",
+			parentToolCallId: "cm2",
+			toolName: "read",
+			input: { path: "src/x.ts" },
+		}, ctx);
+		expect(
+			emit("tool_result", {
+				toolCallId: "cm2/1",
+				parentToolCallId: "cm2",
+				toolName: "read",
+				input: { path: "src/x.ts" },
+				content: [{ type: "text", text: fileText }],
+			}, ctx),
+		).toBeUndefined();
+
+		// Top-level read of src/x.ts passes through because cm2/1 never entered context
+		emit("tool_call", { toolCallId: "r-x1", toolName: "read", input: { path: "src/x.ts" } }, ctx);
+		expect(
+			emit("tool_result", {
+				toolCallId: "r-x1",
+				toolName: "read",
+				input: { path: "src/x.ts" },
+				content: [{ type: "text", text: fileText }],
+			}, ctx),
+		).toBeUndefined();
+
+		// A later nested tools.read() inside codemode still gets raw content (not a dedup pointer)
+		expect(
+			emit("tool_result", {
+				toolCallId: "cm3/1",
+				parentToolCallId: "cm3",
+				toolName: "read",
+				input: { path: "src/x.ts" },
+				content: [{ type: "text", text: fileText }],
+			}, ctx),
+		).toBeUndefined();
+
+		// 3. Nested tools.bash() with ANSI/oversized output must not be modified before JS sees it
+		expect(
+			emit("tool_result", {
+				toolCallId: "cm3/2",
+				parentToolCallId: "cm3",
+				toolName: "bash",
+				content: [{ type: "text", text: "\x1b[32m" + "x".repeat(30_000) + "\x1b[0m" }],
+			}, ctx),
+		).toBeUndefined();
+
+		// 4. Nested tools.edit() still invalidates active reads for src/x.ts
+		emit("tool_result", {
+			toolCallId: "cm3/3",
+			parentToolCallId: "cm3",
+			toolName: "edit",
+			input: { path: "src/x.ts" },
+			content: [{ type: "text", text: "ok" }],
+		}, ctx);
+		emit("tool_call", { toolCallId: "r-x2", toolName: "read", input: { path: "src/x.ts" } }, ctx);
+		expect(
+			emit("tool_result", {
+				toolCallId: "r-x2",
+				toolName: "read",
+				input: { path: "src/x.ts" },
+				content: [{ type: "text", text: fileText }],
+			}, ctx),
+		).toBeUndefined();
+	});
 });

@@ -829,9 +829,13 @@ export function registerMicrocompact(
 		if (!resolveDedupReadsEnabled(env)) return;
 		const call = event as {
 			toolCallId?: string;
+			parentToolCallId?: string;
 			toolName?: string;
 			input?: unknown;
 		};
+		// Nested calls (e.g. tools.read() inside a codemode script) do not enter
+		// the model's conversation context directly; only the outer tool result does.
+		if (call.parentToolCallId) return;
 		if (!isFileReadTool(call.toolName) || typeof call.toolCallId !== "string") {
 			return;
 		}
@@ -846,6 +850,7 @@ export function registerMicrocompact(
 	pi.on("tool_result", (event, ctx) => {
 		const toolEvent = event as {
 			toolCallId?: string;
+			parentToolCallId?: string;
 			toolName?: string;
 			isError?: boolean;
 			input?: unknown;
@@ -875,6 +880,11 @@ export function registerMicrocompact(
 		if (modifiedPaths.length > 0) {
 			invalidatePathsForSession(sessionId, modifiedPaths);
 		}
+
+		// Nested tool results (e.g. tools.read/tools.bash inside a codemode script)
+		// return to the parent tool's runtime rather than the model's transcript.
+		// Never record them as "in context", dedup them, or spill/sanitize them.
+		if (toolEvent.parentToolCallId) return;
 
 		// 0. Ingestion-time byte-identical image deduplication (0% cache invalidation).
 		// Applies to ALL tools (Read, codemode, etc.) when aggressive server clearing is off.
