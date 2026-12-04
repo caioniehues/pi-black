@@ -1,10 +1,12 @@
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
 import { wrapAnthropicProvider } from "../src/anthropic-provider.ts";
+import { resolveAutoTtlThreshold } from "../src/cache-optimizer.ts";
 import {
 	applyCacheTtlStatus,
 	CACHE_TTL_ENTRY_TYPE,
 	type CacheTtl,
+	type CacheTtlController,
 	currentCacheTtl,
 	nextCacheTtlCycle,
 	registerCacheTtl,
@@ -113,12 +115,13 @@ export default function piBlack(pi: ExtensionAPI): void {
 	);
 
 	let microcompactController: ReturnType<typeof registerMicrocompact> | undefined;
+	let cacheTtlController: CacheTtlController | undefined;
 	let consecutiveIdleWarmPings = 0;
 
 	if (typeof pi.on === "function") {
 		registerAnthropicPrefixCacheCompaction(pi);
 		registerThinkingBinding(pi, telemetry, process.env, stabilizer);
-		registerCacheTtl(pi);
+		cacheTtlController = registerCacheTtl(pi);
 		microcompactController = registerMicrocompact(pi, telemetry);
 
 		// Coordinate with Pi's built-in CacheWarmer:
@@ -128,10 +131,10 @@ export default function piBlack(pi: ExtensionAPI): void {
 		// 3) Cap consecutive unattended warm pings when user is AFK.
 		pi.on("cache_warming_decision", (event, ctx) => {
 			if (event.action !== "warm") return;
-			const snap = telemetry.snapshot();
+			const rateLimits = telemetry.getRateLimits();
 			if (
-				snap.rateLimits?.fiveHourUtilization !== undefined &&
-				snap.rateLimits.fiveHourUtilization >= CACHE_WARM_QUOTA_STOP_THRESHOLD
+				rateLimits?.fiveHourUtilization !== undefined &&
+				rateLimits.fiveHourUtilization >= CACHE_WARM_QUOTA_STOP_THRESHOLD
 			) {
 				telemetry.recordCacheWarmSuppressed();
 				return { action: "stop" as const };
@@ -198,6 +201,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 				typeof ctx.sessionManager.getBranch === "function"
 					? ctx.sessionManager.getBranch()
 					: [];
+			telemetry.resetBranchState(sessionId, readWarmthState(branch));
 			const restoredFiles = readFilesApiState(branch);
 			if (restoredFiles) {
 				sharedFilesOffloader.restoreState(sessionId, restoredFiles);
@@ -344,6 +348,8 @@ export default function piBlack(pi: ExtensionAPI): void {
 					const action = parts[1]?.toLowerCase();
 					if (!action) {
 						await runInteractiveSettingsMenu(ctx.ui);
+						cacheTtlController?.syncBaseline();
+						telemetry.clearSticky1h(ctx.sessionManager?.getSessionId?.());
 						applyCacheTtlStatus(ctx);
 						if (
 							ctx?.hasUI &&
@@ -365,6 +371,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 							return;
 						}
 						if (!parts[2] || res.resetKeys.includes("cacheTtl")) {
+							cacheTtlController?.syncBaseline();
 							telemetry.clearSticky1h(ctx.sessionManager?.getSessionId?.());
 						}
 						applyCacheTtlStatus(ctx);
@@ -389,6 +396,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 						return;
 					}
 					if (res.spec.key === "cacheTtl") {
+						cacheTtlController?.syncBaseline();
 						telemetry.clearSticky1h(ctx.sessionManager?.getSessionId?.());
 					}
 					applyCacheTtlStatus(ctx);
@@ -454,7 +462,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 					applyCacheTtlStatus(ctx);
 					const description =
 						next === "auto"
-							? "Anthropic cache TTL: auto (1h on tools+system, messages auto-promote to 1h above 25k tokens)"
+							? `Anthropic cache TTL: auto (1h on tools+system, messages auto-promote to 1h above ${resolveAutoTtlThreshold().toLocaleString()} tokens)`
 							: next === "1h"
 								? "Anthropic cache TTL: 1 hour (writes cost 2x base input)"
 								: "Anthropic cache TTL: 5 minutes (writes cost 1.25x base input)";

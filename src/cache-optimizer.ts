@@ -4,6 +4,9 @@ import {
 } from "./telemetry.ts";
 import {
 	AGENT_SDK_SYSTEM_PROMPT,
+	BILLING_HEADER_PREFIX,
+	ensurePayloadBeta,
+	estimateImageTokens,
 	isDisabledFlag,
 	isEnabledFlag,
 	isObject,
@@ -88,13 +91,52 @@ export function resolveAnchorBreakpointEnabled(
 	return !isDisabledFlag(env.PI_BLACK_ANCHOR_BREAKPOINT);
 }
 
-/** Rough char/4 token estimate used for auto-TTL threshold decisions. */
-export function estimatePayloadTokens(payload: JsonObject): number {
+function estimateValueTokens(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return Math.ceil(value.length / 4);
+	if (isObject(value)) {
+		if (value.type === "image") {
+			return estimateImageTokens(value);
+		}
+		if (value.type === "tool_result" && Array.isArray(value.content)) {
+			let sum = 20;
+			for (const sub of value.content) {
+				sum += estimateValueTokens(sub);
+			}
+			return sum;
+		}
+	}
 	try {
-		return Math.ceil(JSON.stringify(payload).length / 4);
+		return Math.ceil(JSON.stringify(value).length / 4);
 	} catch {
 		return 0;
 	}
+}
+
+/** Rough char/4 + PNG-IHDR vision token estimate used for auto-TTL threshold decisions. */
+export function estimatePayloadTokens(payload: JsonObject): number {
+	let total = 0;
+	if (Array.isArray(payload.tools)) {
+		for (const tool of payload.tools) total += estimateValueTokens(tool);
+	}
+	if (Array.isArray(payload.system)) {
+		for (const block of payload.system) total += estimateValueTokens(block);
+	} else if (typeof payload.system === "string") {
+		total += estimateValueTokens(payload.system);
+	}
+	if (Array.isArray(payload.messages)) {
+		for (const msg of payload.messages) {
+			if (!isObject(msg)) continue;
+			if (typeof msg.content === "string") {
+				total += estimateValueTokens(msg.content);
+			} else if (Array.isArray(msg.content)) {
+				for (const block of msg.content) {
+					total += estimateValueTokens(block);
+				}
+			}
+		}
+	}
+	return total;
 }
 
 function hasAnyCacheControl(payload: JsonObject): boolean {
@@ -203,7 +245,7 @@ export function splitStaticDynamicSystem(
 			isObject(block) &&
 			block.type === "text" &&
 			typeof block.text === "string" &&
-			!block.text.startsWith("x-anthropic-billing-header: ") &&
+			!block.text.startsWith(BILLING_HEADER_PREFIX) &&
 			block.text !== AGENT_SDK_SYSTEM_PROMPT
 		) {
 			const match = STATIC_SYSTEM_SPLIT_RE.exec(block.text);
@@ -251,7 +293,9 @@ function attachCacheControlToMessage(
 					block.type === "tool_removal")
 			) {
 				if (block.cache_control != null) return false;
-				message.content[i] = { ...block, cache_control: { ...cacheControl } };
+				const nextContent = [...message.content];
+				nextContent[i] = { ...block, cache_control: { ...cacheControl } };
+				message.content = nextContent;
 				return true;
 			}
 		}
@@ -363,15 +407,6 @@ export function enforceMonotonicCacheTtl(payload: JsonObject): number {
 		}
 	}
 	return fixed;
-}
-
-function ensureBeta(payload: JsonObject, beta: string): void {
-	const current = Array.isArray(payload.betas)
-		? payload.betas.filter((item): item is string => typeof item === "string")
-		: [];
-	if (!current.includes(beta)) {
-		payload.betas = [...current, beta];
-	}
 }
 
 /**
@@ -646,10 +681,10 @@ export function optimizeAnthropicPayload(
 	const ttlMode = opts.ttlMode ?? resolveCacheTtlMode(env);
 	const autoThreshold =
 		opts.autoTtlThresholdTokens ?? resolveAutoTtlThreshold(env);
-	const estimatedTokens = Math.max(
-		opts.observedCachedTokens ?? 0,
-		estimatePayloadTokens(payload),
-	);
+	const estimatedTokens =
+		!isWarmPing && ttlMode === "auto"
+			? Math.max(opts.observedCachedTokens ?? 0, estimatePayloadTokens(payload))
+			: (opts.observedCachedTokens ?? 0);
 
 	const isSmallHeadless =
 		!isWarmPing &&
@@ -744,7 +779,7 @@ export function optimizeAnthropicPayload(
 		isLongTtl(container.cache_control),
 	);
 	if (usedLongTtl) {
-		ensureBeta(payload, EXTENDED_CACHE_TTL_BETA);
+		ensurePayloadBeta(payload, EXTENDED_CACHE_TTL_BETA);
 	}
 
 	return {

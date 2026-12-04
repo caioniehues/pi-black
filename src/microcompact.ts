@@ -1,22 +1,33 @@
 import { createHash } from "node:crypto";
-import {
-	mkdirSync,
-	readdirSync,
-	renameSync,
-	statSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolveContextManagementMode } from "./claude-code-protocol.ts";
 import {
 	type PiBlackTelemetry,
 	readWarmthState,
 } from "./telemetry.ts";
-import { isDisabledFlag, isObject as isRecord } from "./utils.ts";
+import {
+	DEFAULT_MAX_TOOL_RESULT_CHARS,
+	resolveMaxToolResultChars,
+	resolveToolHygieneEnabled,
+	sanitizeToolResultText,
+	spillOversizedToolResult,
+} from "./tool-hygiene.ts";
+import {
+	estimateImageBytes,
+	estimateImageTokens,
+	imageBase64Data,
+	isDisabledFlag,
+	isObject as isRecord,
+} from "./utils.ts";
+
+export {
+	DEFAULT_MAX_TOOL_RESULT_CHARS,
+	estimateImageTokens,
+	resolveMaxToolResultChars,
+	resolveToolHygieneEnabled,
+	sanitizeToolResultText,
+	spillOversizedToolResult,
+};
 
 export const DEFAULT_WARM_BREAKEVEN_MIN_TOKENS = 40_000;
 
@@ -51,14 +62,12 @@ export const MICROCOMPACT_ENTRY_TYPE = "pi-black:microcompact";
 export const DEFAULT_KEEP_RECENT_TOOL_RESULTS = 4;
 export const DEFAULT_MICROCOMPACT_MIN_CHARS = 800;
 export const DEFAULT_KEEP_RECENT_IMAGES = 2;
-export const DEFAULT_MAX_TOOL_RESULT_CHARS = 24_000;
-const SPILL_OUTPUT_TTL_MS = 7 * 24 * 3600_000;
 const SUPERSEDED_MIN_CHARS = 200;
 const ERROR_MIN_CHARS = 4_000;
 const DEDUP_READ_MIN_CHARS = 300;
+const MAX_ACTIVE_READ_CHARS_PER_SESSION = 10 * 1024 * 1024;
 const RESUME_MIN_MESSAGES = 6;
 const DEFAULT_TTL_FALLBACK_MS = 5 * 60 * 1000;
-let spillCleanupDone = false;
 
 interface ContentBlockLike {
 	type?: string;
@@ -93,12 +102,6 @@ export function resolveMicrocompactEnabled(
 	return !isDisabledFlag(env.PI_BLACK_MICROCOMPACT);
 }
 
-export function resolveToolHygieneEnabled(
-	env: NodeJS.ProcessEnv = process.env,
-): boolean {
-	return !isDisabledFlag(env.PI_BLACK_TOOL_HYGIENE);
-}
-
 export function resolveDedupReadsEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -115,125 +118,6 @@ export function resolveColdImageEvictionEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
 	return !isDisabledFlag(env.PI_BLACK_EVICT_COLD_IMAGES);
-}
-
-export function resolveMaxToolResultChars(
-	env: NodeJS.ProcessEnv = process.env,
-): number {
-	const raw = env.PI_BLACK_MAX_TOOL_RESULT_CHARS?.trim();
-	if (!raw) return DEFAULT_MAX_TOOL_RESULT_CHARS;
-	if (isDisabledFlag(raw)) return 0;
-	const parsed = Number(raw);
-	return Number.isFinite(parsed) && parsed > 0
-		? Math.floor(parsed)
-		: DEFAULT_MAX_TOOL_RESULT_CHARS;
-}
-
-function defaultSpillDir(env: NodeJS.ProcessEnv = process.env): string {
-	const agentDir = env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-	return join(agentDir, "cache", "pi-black", "outputs");
-}
-
-function pruneOldSpillFiles(dir: string, now: number): void {
-	if (spillCleanupDone) return;
-	spillCleanupDone = true;
-	try {
-		for (const name of readdirSync(dir)) {
-			if (!name.endsWith(".log")) continue;
-			const full = join(dir, name);
-			try {
-				if (now - statSync(full).mtimeMs > SPILL_OUTPUT_TTL_MS) {
-					unlinkSync(full);
-				}
-			} catch {
-				// Best-effort cleanup.
-			}
-		}
-	} catch {
-		// Directory may not exist yet.
-	}
-}
-
-/**
- * Spills runaway non-`read` tool output (such as large MCP or bash dumps) to
- * disk at ingestion time and replaces the middle with a head+tail preview
- * pointing to the exact saved file. Zero cache invalidation.
- */
-export function spillOversizedToolResult(
-	text: string,
-	toolName: string,
-	options?: {
-		maxChars?: number;
-		spillDir?: string;
-		now?: number;
-		env?: NodeJS.ProcessEnv;
-	},
-): { text: string; spillPath: string; charsSaved: number } | undefined {
-	const env = options?.env ?? process.env;
-	const maxChars = options?.maxChars ?? resolveMaxToolResultChars(env);
-	if (maxChars <= 0 || text.length <= maxChars) return undefined;
-
-	const dir = options?.spillDir ?? defaultSpillDir(env);
-	const now = options?.now ?? Date.now();
-	const digest = createHash("sha256").update(text).digest("hex").slice(0, 16);
-	const safeTool = toolName.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 24) || "tool";
-	const spillPath = join(dir, `${safeTool}-${digest}.log`);
-
-	try {
-		mkdirSync(dir, { recursive: true });
-		pruneOldSpillFiles(dir, now);
-		const tmp = `${spillPath}.${process.pid}.${now}.tmp`;
-		writeFileSync(tmp, text, "utf8");
-		renameSync(tmp, spillPath);
-	} catch {
-		return undefined;
-	}
-
-	const headBudget = Math.max(200, Math.floor(maxChars * 0.55));
-	const tailBudget = Math.max(200, Math.floor(maxChars * 0.35));
-	const head = text.slice(0, headBudget);
-	const tail = text.slice(text.length - tailBudget);
-	const omitted = text.length - head.length - tail.length;
-	const preview = `${head}\n\n[... ${omitted.toLocaleString()} chars omitted by Pi Black (${text.length.toLocaleString()} total -> ${head.length.toLocaleString()} head + ${tail.length.toLocaleString()} tail). Full output saved at ${spillPath} — use read with offset/limit if needed ...]\n\n${tail}`;
-	if (preview.length >= text.length) return undefined;
-	return {
-		text: preview,
-		spillPath,
-		charsSaved: text.length - preview.length,
-	};
-}
-
-/**
- * Cleans terminal noise from non-file tool output BEFORE it enters conversation
- * history/cache (zero cache invalidation):
- * - Strips ANSI CSI/OSC/VT control sequences via Node's built-in helper
- * - Collapses carriage-return (`\r`) spinner/progress-bar overwrite frames
- * - Normalizes CRLF and collapses runs of 3+ consecutive blank lines
- */
-export function sanitizeToolResultText(text: string): string {
-	if (!text) return text;
-	// Normalize CRLF to LF first so bare `\r` exclusively represents terminal
-	// line-overwrite progress bars / spinners.
-	let cleaned = stripVTControlCharacters(text.replace(/\r\n/gu, "\n"));
-
-	if (cleaned.includes("\r")) {
-		cleaned = cleaned
-			.split("\n")
-			.map((line) => {
-				if (!line.includes("\r")) return line;
-				const frames = line.split("\r");
-				// Keep the last non-empty overwrite frame on that line.
-				for (let i = frames.length - 1; i >= 0; i--) {
-					if (frames[i].length > 0) return frames[i];
-				}
-				return "";
-			})
-			.join("\n");
-	}
-
-	cleaned = cleaned.replace(/[ \t]+$/gmu, "");
-	cleaned = cleaned.replace(/\n{3,}/gu, "\n\n");
-	return cleaned;
 }
 
 function extractTargetFromArgs(
@@ -326,51 +210,6 @@ function alreadyCleared(content: unknown): boolean {
 		return content[0].text.startsWith("[Tool output cleared");
 	}
 	return false;
-}
-
-function imageBase64Data(block: ContentBlockLike): string {
-	return typeof block.data === "string"
-		? block.data
-		: isRecord(block.source) && typeof block.source.data === "string"
-			? block.source.data
-			: "";
-}
-
-function estimateImageBytes(block: ContentBlockLike): number {
-	const data = imageBase64Data(block);
-	// Base64 expands raw bytes by 4/3.
-	return Math.floor((data.length * 3) / 4);
-}
-
-/**
- * Estimates Anthropic vision tokens for an image block. For PNGs, parses IHDR
- * width/height from the first 24 decoded bytes and applies Anthropic's 1568px
- * long-edge cap and `width * height / 750` formula. Falls back to 1,600 tokens.
- */
-export function estimateImageTokens(block: ContentBlockLike): number {
-	const data = imageBase64Data(block);
-	if (data.length >= 32) {
-		try {
-			const header = Buffer.from(data.slice(0, 48), "base64");
-			if (
-				header.length >= 24 &&
-				header[0] === 0x89 &&
-				header[1] === 0x50 &&
-				header[2] === 0x4e &&
-				header[3] === 0x47
-			) {
-				const w = header.readUInt32BE(16);
-				const h = header.readUInt32BE(20);
-				if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
-					const scale = Math.min(1, 1568 / Math.max(w, h));
-					return Math.max(1, Math.round((w * scale * h * scale) / 750));
-				}
-			}
-		} catch {
-			// Fall back to default estimate on malformed base64.
-		}
-	}
-	return 1_600;
 }
 
 function imageMimeType(block: ContentBlockLike): string {
@@ -520,7 +359,21 @@ export function applyPersistedMicrocompact<T extends AgentMessageLike>(
 		const rec = cleared.get(msg.toolCallId);
 		if (!rec) return msg;
 
-		if (rec.evictImages && Array.isArray(msg.content) && hasImageBlock(msg.content)) {
+		// Apply full text tombstone first: a tombstone replaces the entire message
+		// content (including any images that were evicted on an earlier sweep).
+		if (rec.tombstone && !alreadyCleared(msg.content)) {
+			applied++;
+			if (typeof msg.content === "string") {
+				return { ...msg, content: rec.tombstone };
+			}
+			return { ...msg, content: [{ type: "text", text: rec.tombstone }] };
+		}
+
+		if (
+			rec.evictImages &&
+			Array.isArray(msg.content) &&
+			hasImageBlock(msg.content)
+		) {
 			let touched = false;
 			const nextContent = (msg.content as ContentBlockLike[]).map((block) => {
 				if (isRecord(block) && block.type === "image") {
@@ -539,14 +392,6 @@ export function applyPersistedMicrocompact<T extends AgentMessageLike>(
 				applied++;
 				return { ...msg, content: nextContent };
 			}
-		}
-
-		if (rec.tombstone && !alreadyCleared(msg.content)) {
-			applied++;
-			if (typeof msg.content === "string") {
-				return { ...msg, content: rec.tombstone };
-			}
-			return { ...msg, content: [{ type: "text", text: rec.tombstone }] };
 		}
 		return msg;
 	});
@@ -811,6 +656,53 @@ function readDedupeKey(args: Record<string, unknown> | undefined): string | unde
 	return `${filePath}::${String(offset)}::${String(limit)}`;
 }
 
+interface SessionReadCache {
+	byKey: Map<string, ActiveReadRecord>;
+	byPath: Map<string, Set<string>>;
+	totalChars: number;
+}
+
+function createSessionReadCache(): SessionReadCache {
+	return { byKey: new Map(), byPath: new Map(), totalChars: 0 };
+}
+
+function deleteReadKey(cache: SessionReadCache, key: string): void {
+	const existing = cache.byKey.get(key);
+	if (!existing) return;
+	cache.byKey.delete(key);
+	cache.totalChars = Math.max(0, cache.totalChars - existing.chars);
+	const keys = cache.byPath.get(existing.filePath);
+	if (keys) {
+		keys.delete(key);
+		if (keys.size === 0) cache.byPath.delete(existing.filePath);
+	}
+}
+
+function storeReadRecord(
+	cache: SessionReadCache,
+	key: string,
+	record: ActiveReadRecord,
+): void {
+	deleteReadKey(cache, key);
+	if (record.chars > MAX_ACTIVE_READ_CHARS_PER_SESSION) return;
+	while (
+		cache.totalChars + record.chars > MAX_ACTIVE_READ_CHARS_PER_SESSION &&
+		cache.byKey.size > 0
+	) {
+		const oldestKey = cache.byKey.keys().next().value;
+		if (oldestKey === undefined) break;
+		deleteReadKey(cache, oldestKey);
+	}
+	cache.byKey.set(key, record);
+	cache.totalChars += record.chars;
+	let pathKeys = cache.byPath.get(record.filePath);
+	if (!pathKeys) {
+		pathKeys = new Set();
+		cache.byPath.set(record.filePath, pathKeys);
+	}
+	pathKeys.add(key);
+}
+
 export interface MicrocompactController {
 	requestNextTurn(): void;
 	resetSession(sessionId?: string): void;
@@ -832,8 +724,8 @@ export function registerMicrocompact(
 	const seenSessions = new Set<string>();
 	// Pending read calls waiting for their tool_result: toolCallId -> { key, path }.
 	const pendingReads = new Map<string, { key: string; path: string }>();
-	// Active byte-exact reads currently live in context per session.
-	const activeReadsBySession = new Map<string, Map<string, ActiveReadRecord>>();
+	// Active byte-exact reads currently live in context per session (capped & path-indexed).
+	const activeReadsBySession = new Map<string, SessionReadCache>();
 	// Active byte-exact images currently live in context per session (sha256 -> record).
 	const activeImagesBySession = new Map<string, Map<string, ActiveImageRecord>>();
 	// Persisted tombstones/evictions per session so ephemeral `context` hooks
@@ -864,10 +756,10 @@ export function registerMicrocompact(
 	) => {
 		if (ids.length === 0) return;
 		const idSet = new Set(ids);
-		const map = activeReadsBySession.get(sessionId);
-		if (map) {
-			for (const [key, rec] of map.entries()) {
-				if (idSet.has(rec.toolCallId)) map.delete(key);
+		const cache = activeReadsBySession.get(sessionId);
+		if (cache) {
+			for (const [key, rec] of [...cache.byKey.entries()]) {
+				if (idSet.has(rec.toolCallId)) deleteReadKey(cache, key);
 			}
 		}
 		const imgMap = activeImagesBySession.get(sessionId);
@@ -883,12 +775,14 @@ export function registerMicrocompact(
 		paths: readonly string[],
 	) => {
 		if (paths.length === 0) return;
-		const map = activeReadsBySession.get(sessionId);
-		if (!map) return;
-		const pathSet = new Set(paths);
-		for (const key of [...map.keys()]) {
-			const filePath = key.split("::")[0];
-			if (filePath && pathSet.has(filePath)) map.delete(key);
+		const cache = activeReadsBySession.get(sessionId);
+		if (!cache) return;
+		for (const path of paths) {
+			const keys = cache.byPath.get(path);
+			if (!keys) continue;
+			for (const key of [...keys]) {
+				deleteReadKey(cache, key);
+			}
 		}
 	};
 
@@ -1036,11 +930,11 @@ export function registerMicrocompact(
 				if (fullText.length >= DEDUP_READ_MIN_CHARS) {
 					let sessionReads = activeReadsBySession.get(sessionId);
 					if (!sessionReads) {
-						sessionReads = new Map();
+						sessionReads = createSessionReadCache();
 						activeReadsBySession.set(sessionId, sessionReads);
 					}
 					const digest = createHash("sha256").update(fullText).digest("hex");
-					const existing = sessionReads.get(key);
+					const existing = sessionReads.byKey.get(key);
 					const lineCount = fullText.split("\n").length;
 
 					if (existing && existing.sha256 === digest) {
@@ -1054,17 +948,21 @@ export function registerMicrocompact(
 							};
 						}
 					} else {
-						// Check if any larger active read of the exact same file already
-						// contains this slice verbatim (subset-range deduplication).
+						// Check only earlier active reads of this exact file path for a
+						// superset slice containing this output verbatim.
 						let coveredBySuperset: ActiveReadRecord | undefined;
-						for (const rec of sessionReads.values()) {
-							if (
-								rec.filePath === filePath &&
-								rec.chars > fullText.length &&
-								rec.text.includes(fullText)
-							) {
-								coveredBySuperset = rec;
-								break;
+						const pathKeys = sessionReads.byPath.get(filePath);
+						if (pathKeys) {
+							for (const k of pathKeys) {
+								const rec = sessionReads.byKey.get(k);
+								if (
+									rec &&
+									rec.chars > fullText.length &&
+									rec.text.includes(fullText)
+								) {
+									coveredBySuperset = rec;
+									break;
+								}
 							}
 						}
 						if (coveredBySuperset) {
@@ -1080,7 +978,7 @@ export function registerMicrocompact(
 								};
 							}
 						}
-						sessionReads.set(key, {
+						storeReadRecord(sessionReads, key, {
 							sha256: digest,
 							toolCallId: toolEvent.toolCallId ?? `${key}@${nowFn()}`,
 							filePath,
@@ -1219,39 +1117,38 @@ export function registerMicrocompact(
 		if (wasForcedOrCold) {
 			result = microcompactMessages(messages, { evictColdImages });
 		} else {
-			// Warm breakeven mode: compare a suffix-only sweep (keeping the older
-			// cached prefix untouched) and a value-scored full sweep, picking the
-			// best positive net-gain option.
-			const minFloor = env.PI_BLACK_WARM_MIN_RECLAIM_TOKENS?.trim()
-				? resolveWarmMinReclaimTokens(env)
-				: 8_000;
-			const candidates: Array<MicrocompactResult<AgentMessageLike>> = [];
-			const suffixStart = Math.floor(messages.length / 2);
-			if (suffixStart > 0) {
-				const suffixSweep = microcompactMessages(messages, {
+			// Warm breakeven mode: check the full sweep first and bail out early if
+			// total reclaimable tokens don't even reach the configured floor.
+			const minFloor = resolveWarmMinReclaimTokens(env);
+			const full = microcompactMessages(messages, { evictColdImages });
+			if (full && full.estimatedTokensSaved >= minFloor) {
+				const candidates: Array<MicrocompactResult<AgentMessageLike>> = [];
+				const suffixStart = Math.floor(messages.length / 2);
+				if (suffixStart > 0) {
+					const suffixSweep = microcompactMessages(messages, {
+						evictColdImages,
+						minIndex: suffixStart,
+						preserveUnmodifiedReads: true,
+					});
+					if (suffixSweep) candidates.push(suffixSweep);
+				}
+				const valueFull = microcompactMessages(messages, {
 					evictColdImages,
-					minIndex: suffixStart,
 					preserveUnmodifiedReads: true,
 				});
-				if (suffixSweep) candidates.push(suffixSweep);
-			}
-			const valueFull = microcompactMessages(messages, {
-				evictColdImages,
-				preserveUnmodifiedReads: true,
-			});
-			if (valueFull) candidates.push(valueFull);
-			const full = microcompactMessages(messages, { evictColdImages });
-			if (full) candidates.push(full);
+				if (valueFull) candidates.push(valueFull);
+				candidates.push(full);
 
-			let bestNet = 0;
-			for (const candidate of candidates) {
-				const evalRes = evaluateWarmBreakeven(messages, candidate, {
-					ttlMs: effectiveTtlMs,
-					minReclaimTokens: minFloor,
-				});
-				if (evalRes.worthIt && evalRes.netGain > bestNet) {
-					bestNet = evalRes.netGain;
-					result = candidate;
+				let bestNet = 0;
+				for (const candidate of candidates) {
+					const evalRes = evaluateWarmBreakeven(messages, candidate, {
+						ttlMs: effectiveTtlMs,
+						minReclaimTokens: minFloor,
+					});
+					if (evalRes.worthIt && evalRes.netGain > bestNet) {
+						bestNet = evalRes.netGain;
+						result = candidate;
+					}
 				}
 			}
 		}

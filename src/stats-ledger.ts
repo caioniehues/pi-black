@@ -1,14 +1,11 @@
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { CacheMissReason } from "./telemetry.ts";
-import { isDisabledFlag } from "./utils.ts";
+import {
+	atomicWriteFile,
+	isDisabledFlag,
+	resolvePiAgentDir,
+} from "./utils.ts";
 
 export interface DailyStatsBucket {
 	requests: number;
@@ -66,8 +63,7 @@ export function defaultStatsPath(
 ): string {
 	const custom = env.PI_BLACK_STATS_PATH?.trim();
 	if (custom) return custom;
-	const agentDir = env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-	return join(agentDir, "cache", "pi-black", "stats.json");
+	return join(resolvePiAgentDir(env), "cache", "pi-black", "stats.json");
 }
 
 function isoDateKey(now = Date.now()): string {
@@ -143,10 +139,10 @@ export function recordStatsLedgerDelta(
 	}
 
 	try {
-		mkdirSync(dirname(filePath), { recursive: true });
-		const tmp = `${filePath}.${process.pid}.${now}.tmp`;
-		writeFileSync(tmp, JSON.stringify(ledger, null, 2), "utf8");
-		renameSync(tmp, filePath);
+		atomicWriteFile(filePath, JSON.stringify(ledger, null, 2), {
+			dirMode: 0o700,
+			fileMode: 0o600,
+		});
 	} catch {
 		// Best-effort telemetry persistence; never break a Pi turn.
 	}

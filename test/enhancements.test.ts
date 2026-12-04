@@ -246,34 +246,34 @@ describe("Part B: Server-side compaction (compact_20260112) + SSE replay", () =>
 		]);
 	});
 
-	it("captures streamed compaction block from SSE and replays it on the next turn", async () => {
+	it("captures streamed compaction block synchronously via onProviderStreamEvent and replays it on the next turn", () => {
 		const store = new ServerCompactionStore();
-		const sse = [
-			'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":""}}',
-			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"Summary of earlier turns."}}',
-			'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
-			'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
-			'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Continuing with your task."}}',
-			'event: message_stop\ndata: {"type":"message_stop"}',
-		].join("\n\n") + "\n\n";
+		const observe = store.createStreamEventObserver("sess-sse", () => 0);
+		observe({
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "compaction", content: "" },
+		});
+		observe({
+			type: "content_block_delta",
+			index: 0,
+			delta: { type: "compaction_delta", content: "Summary of earlier turns." },
+		});
+		observe({ type: "content_block_stop", index: 0 });
+		observe({
+			type: "content_block_start",
+			index: 1,
+			content_block: { type: "text", text: "" },
+		});
+		observe({
+			type: "content_block_delta",
+			index: 1,
+			delta: { type: "text_delta", text: "Continuing with your task." },
+		});
+		observe({ type: "message_stop" });
 
-		const encoder = new TextEncoder();
-		const rawResponse = new Response(
-			new ReadableStream({
-				start(controller) {
-					controller.enqueue(encoder.encode(sse));
-					controller.close();
-				},
-			}),
-			{ status: 200, headers: { "content-type": "text/event-stream" } },
-		);
-
-		const observed = store.observeSseResponse("sess-sse", rawResponse);
-		// Client drains the SSE response normally
-		const clientText = await observed.text();
-		expect(clientText).toContain("Continuing with your task.");
-		// Give observer branch microtask tick to finish
-		await new Promise((r) => setTimeout(r, 20));
+		// Synchronously dirty immediately on message_stop (before turn_end).
+		expect(store.consumeDirtyState("sess-sse")?.records).toHaveLength(1);
 
 		const nextMessages = store.injectCompactionBlocks("sess-sse", [
 			{ role: "user", content: "old turn" },

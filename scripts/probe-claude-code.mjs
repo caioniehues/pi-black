@@ -15,9 +15,11 @@ import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { wrapAnthropicProvider } from "../src/anthropic-provider.ts";
+import { resolveCacheTtlMode } from "../src/cache-optimizer.ts";
 import {
 	CLAUDE_CODE_VERSION,
 	claudeCodeVersionFingerprint,
+	resolveThinkingDisplayMode,
 } from "../src/claude-code-protocol.ts";
 
 const PROBE_PROMPT = "Reply with exactly: PROBE_OK";
@@ -237,9 +239,13 @@ try {
 			pbReq.json.system?.[1]?.cache_control?.type === "ephemeral",
 		`claude=${JSON.stringify(ccReq.json.system?.[1]?.cache_control)}, pi-black=${JSON.stringify(pbReq.json.system?.[1]?.cache_control)}`,
 	);
+	const expectedThinkingDisplay = resolveThinkingDisplayMode();
 	check(
-		"thinking.display parity matches local claude",
-		ccReq.json.thinking?.display === pbReq.json.thinking?.display,
+		"thinking.display matches configured mode (claude defaults to omitted; pi-black defaults to summarized)",
+		(ccReq.json.thinking?.display === "omitted" ||
+			ccReq.json.thinking?.display === "summarized") &&
+			(expectedThinkingDisplay === "preserve" ||
+				pbReq.json.thinking?.display === expectedThinkingDisplay),
 		`claude=${ccReq.json.thinking?.display}, pi-black=${pbReq.json.thinking?.display}`,
 	);
 	check(
@@ -249,9 +255,11 @@ try {
 		JSON.stringify(pbReq.json.context_management),
 	);
 	const pbBetas = String(pbReq.headers["anthropic-beta"] ?? "");
+	const expectExtendedTtlBeta = resolveCacheTtlMode() !== "5m";
 	check(
-		"pi-black sends extended-cache-ttl, context-management, thinking-token-count, and effort betas",
-		pbBetas.includes("extended-cache-ttl-2025-04-11") &&
+		`pi-black sends context-management, thinking-token-count, and effort betas${expectExtendedTtlBeta ? " (+ extended-cache-ttl)" : ""}`,
+		(!expectExtendedTtlBeta ||
+			pbBetas.includes("extended-cache-ttl-2025-04-11")) &&
 			pbBetas.includes("context-management-2025-06-27") &&
 			pbBetas.includes("thinking-token-count-2026-05-13") &&
 			pbBetas.includes("effort-2025-11-24"),

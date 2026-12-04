@@ -77,6 +77,12 @@ jobs:
           cp install.sh launcher.sh release-assets/
           ./scripts/write-provenance.sh release-assets/PROVENANCE.txt "$RELEASE_TAG"
           cd release-assets
+          shopt -s nullglob
+          patch_assets=(00*.patch)
+          if (( ${#patch_assets[@]} == 0 )); then
+            echo "No patch files staged in release-assets" >&2
+            exit 1
+          fi
           checksum_assets=(
             pi-darwin-arm64.tar.gz
             pi-darwin-x64.tar.gz
@@ -84,12 +90,7 @@ jobs:
             pi-linux-x64.tar.gz
             pi-windows-arm64.zip
             pi-windows-x64.zip
-            0001-feat-ai-add-Claude-Code-OAuth-request-compatibility.patch
-            0002-fix-ai-harden-Claude-Code-cch-body-patching.patch
-            0003-feat-coding-agent-customize-Pi-Black-startup.patch
-            0004-fix-ai-update-Claude-Code-protocol-to-2.1.332.patch
-            0005-fix-ai-disable-message-threads-for-Claude-Code-OAuth.patch
-            0006-fix-ai-match-native-cch-hash-view-and-use-cli-entryp.patch
+            "${patch_assets[@]}"
             PI_BUILD_INPUTS.env
             BUILD.md
             PROVENANCE.txt
@@ -140,6 +141,12 @@ jobs:
             exit 1
           fi
           cd release-assets
+          shopt -s nullglob
+          patch_assets=(00*.patch)
+          if (( ${#patch_assets[@]} == 0 )); then
+            echo "No patch files found in release-assets" >&2
+            exit 1
+          fi
           assets=(
             pi-darwin-arm64.tar.gz
             pi-darwin-x64.tar.gz
@@ -147,12 +154,7 @@ jobs:
             pi-linux-x64.tar.gz
             pi-windows-arm64.zip
             pi-windows-x64.zip
-            0001-feat-ai-add-Claude-Code-OAuth-request-compatibility.patch
-            0002-fix-ai-harden-Claude-Code-cch-body-patching.patch
-            0003-feat-coding-agent-customize-Pi-Black-startup.patch
-            0004-fix-ai-update-Claude-Code-protocol-to-2.1.332.patch
-            0005-fix-ai-disable-message-threads-for-Claude-Code-OAuth.patch
-            0006-fix-ai-match-native-cch-hash-view-and-use-cli-entryp.patch
+            "${patch_assets[@]}"
             PI_BUILD_INPUTS.env
             BUILD.md
             PROVENANCE.txt

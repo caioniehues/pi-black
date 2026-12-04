@@ -6,6 +6,7 @@ import {
 	scrubStockHarnessIdentity,
 } from "./claude-code-protocol.ts";
 import {
+	isBillingHeaderBlock,
 	isDisabledFlag,
 	isObject,
 	type JsonObject,
@@ -20,14 +21,6 @@ export function resolvePinSystemPrefixEnabled(
 	return !isDisabledFlag(env.PI_BLACK_PIN_SYSTEM_PREFIX);
 }
 
-function isBillingBlock(block: unknown): boolean {
-	return (
-		isObject(block) &&
-		typeof block.text === "string" &&
-		block.text.startsWith("x-anthropic-billing-header: ")
-	);
-}
-
 function extractTailSystemTexts(
 	system: unknown,
 	scrubHarness = false,
@@ -35,7 +28,7 @@ function extractTailSystemTexts(
 	if (!Array.isArray(system)) return [];
 	const texts: string[] = [];
 	for (const block of system) {
-		if (isBillingBlock(block)) continue;
+		if (isBillingHeaderBlock(block)) continue;
 		if (
 			isObject(block) &&
 			block.type === "text" &&
@@ -246,7 +239,7 @@ export class PrefixStabilizer {
 		const tailBlocks: unknown[] = [];
 		for (const block of input.system) {
 			if (
-				isBillingBlock(block) ||
+				isBillingHeaderBlock(block) ||
 				(isObject(block) && block.text === AGENT_SDK_SYSTEM_PROMPT)
 			) {
 				leading.push(block);
@@ -300,6 +293,7 @@ export class PrefixStabilizer {
 			if (idx >= nextMessages.length) continue;
 			if (hashMessageWithoutCacheControl(nextMessages[idx]) !== rec.originalHash) {
 				existing.injectedUpdates.delete(idx);
+				existing.dirty = true;
 				continue;
 			}
 			if (appendSystemUpdateAtIndex(nextMessages, idx, rec.updateText)) {
@@ -335,7 +329,8 @@ export class PrefixStabilizer {
 				const originalHash = hashMessageWithoutCacheControl(
 					input.messages[targetIdx],
 				);
-				if (!existing.injectedUpdates.has(targetIdx)) {
+				const prevRec = existing.injectedUpdates.get(targetIdx);
+				if (!prevRec) {
 					if (!appendSystemUpdateAtIndex(nextMessages, targetIdx, updateText)) {
 						return { payload: input, quarantined: false, deltaLines: 0 };
 					}
@@ -343,12 +338,33 @@ export class PrefixStabilizer {
 						originalHash,
 						updateText,
 					});
+					existing.lastSeenText = combinedText;
 					existing.dirty = true;
 					newDeltaLines = nonEmptyAdded.length;
+				} else if (prevRec.originalHash === originalHash) {
+					const existingLines = new Set(prevRec.updateText.split("\n"));
+					const freshLines = nonEmptyAdded.filter((l) => !existingLines.has(l));
+					if (freshLines.length > 0) {
+						const mergedUpdate = `${prevRec.updateText}\n${freshLines.join("\n")}`;
+						nextMessages[targetIdx] = input.messages[targetIdx];
+						if (
+							!appendSystemUpdateAtIndex(nextMessages, targetIdx, mergedUpdate)
+						) {
+							return { payload: input, quarantined: false, deltaLines: 0 };
+						}
+						existing.injectedUpdates.set(targetIdx, {
+							originalHash,
+							updateText: mergedUpdate,
+						});
+						newDeltaLines = freshLines.length;
+					}
+					existing.lastSeenText = combinedText;
+					existing.dirty = true;
 				}
+			} else {
+				existing.lastSeenText = combinedText;
+				existing.dirty = true;
 			}
-			existing.lastSeenText = combinedText;
-			existing.dirty = true;
 		}
 
 		const restoredSystem = [...leading, ...cloneSystemBlocks(existing.blocks)];
@@ -395,7 +411,7 @@ export class PrefixStabilizer {
 		const leading: unknown[] = [];
 		for (const block of system) {
 			if (
-				isBillingBlock(block) ||
+				isBillingHeaderBlock(block) ||
 				(isObject(block) && block.text === AGENT_SDK_SYSTEM_PROMPT)
 			) {
 				leading.push(block);

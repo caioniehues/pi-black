@@ -13,6 +13,13 @@ import {
 	optimizeAnthropicPayload,
 } from "./cache-optimizer.ts";
 import {
+	CCH_PLACEHOLDER,
+	cchHashInput,
+	patchClaudeCodeCch,
+	XxHash64Hasher,
+	xxHash64,
+} from "./cch.ts";
+import {
 	FilesApiImageOffloader,
 	resolveFilesApiImagesEnabled,
 } from "./files-api.ts";
@@ -24,10 +31,15 @@ import {
 } from "./telemetry.ts";
 import {
 	AGENT_SDK_SYSTEM_PROMPT,
+	BILLING_HEADER_PREFIX,
+	ensurePayloadBeta,
+	isDisabledFlag,
 	isObject,
 	type JsonObject,
 	LEGACY_PI_OAUTH_SYSTEM_PROMPT,
 } from "./utils.ts";
+
+export { cchHashInput, patchClaudeCodeCch, XxHash64Hasher, xxHash64 };
 
 export const CLAUDE_CODE_VERSION = "2.1.336";
 // Use interactive "cli" entrypoint rather than "sdk-cli": headless sdk-*
@@ -39,14 +51,6 @@ export const CLAUDE_CODE_ENTRYPOINT = "cli";
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 const ENTRYPOINT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/u;
-const CCH_PLACEHOLDER = "cch=00000";
-const CCH_SEED = 0x4d659218e32a3268n;
-const MASK_64 = 0xffffffffffffffffn;
-const PRIME64_1 = 0x9e3779b185ebca87n;
-const PRIME64_2 = 0xc2b2ae3d27d4eb4fn;
-const PRIME64_3 = 0x165667b19e3779f9n;
-const PRIME64_4 = 0x85ebca77c2b2ae63n;
-const PRIME64_5 = 0x27d4eb2f165667c5n;
 export { AGENT_SDK_SYSTEM_PROMPT, LEGACY_PI_OAUTH_SYSTEM_PROMPT };
 // Exact stock Pi / Shuvpi harness identity sentences (Pi <=1.4 and Pi 1.5+).
 const STOCK_HARNESS_IDENTITIES = [
@@ -129,14 +133,7 @@ export function resolveContextManagementMode(
 	env: NodeJS.ProcessEnv = process.env,
 ): ContextManagementMode {
 	const value = env.PI_BLACK_CONTEXT_MANAGEMENT?.trim().toLowerCase();
-	if (
-		value === "0" ||
-		value === "false" ||
-		value === "no" ||
-		value === "off"
-	) {
-		return "off";
-	}
+	if (isDisabledFlag(value)) return "off";
 	if (value === "aggressive") return "aggressive";
 	if (value === "compact") return "compact";
 	return "cc";
@@ -169,16 +166,7 @@ export function resolveThinkingDisplayMode(
 export function resolveScrubHarnessIdentityEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-	const value = env.PI_BLACK_SCRUB_HARNESS_IDENTITY?.trim().toLowerCase();
-	if (
-		value === "0" ||
-		value === "false" ||
-		value === "no" ||
-		value === "off"
-	) {
-		return false;
-	}
-	return true;
+	return !isDisabledFlag(env.PI_BLACK_SCRUB_HARNESS_IDENTITY);
 }
 
 export function scrubStockHarnessIdentity(text: string): string {
@@ -195,134 +183,84 @@ export function toClaudeCodeToolName(name: string): string {
 	return CLAUDE_CODE_TOOL_LOOKUP.get(name.toLowerCase()) ?? name;
 }
 
-function rotateLeft(value: bigint, bits: bigint): bigint {
-	const normalized = value & MASK_64;
-	return ((normalized << bits) | (normalized >> (64n - bits))) & MASK_64;
-}
-
-function readUint32LE(bytes: Uint8Array, offset: number): bigint {
-	return BigInt(
-		(bytes[offset] |
-			(bytes[offset + 1] << 8) |
-			(bytes[offset + 2] << 16) |
-			(bytes[offset + 3] << 24)) >>>
-			0,
-	);
-}
-
-function readUint64LE(bytes: Uint8Array, offset: number): bigint {
-	return readUint32LE(bytes, offset) | (readUint32LE(bytes, offset + 4) << 32n);
-}
-
-function round(accumulator: bigint, input: bigint): bigint {
-	const mixed = (accumulator + input * PRIME64_2) & MASK_64;
-	return (rotateLeft(mixed, 31n) * PRIME64_1) & MASK_64;
-}
-
-function mergeRound(accumulator: bigint, value: bigint): bigint {
-	return ((accumulator ^ round(0n, value)) * PRIME64_1 + PRIME64_4) & MASK_64;
-}
-
-export class XxHash64Hasher {
-	private readonly seed: bigint;
-	private v1: bigint;
-	private v2: bigint;
-	private v3: bigint;
-	private v4: bigint;
-	private totalLength = 0n;
-	private readonly buffer = new Uint8Array(32);
-	private buffered = 0;
-
-	constructor(seed = 0n) {
-		this.seed = seed & MASK_64;
-		this.v1 = (this.seed + PRIME64_1 + PRIME64_2) & MASK_64;
-		this.v2 = (this.seed + PRIME64_2) & MASK_64;
-		this.v3 = this.seed;
-		this.v4 = (this.seed - PRIME64_1) & MASK_64;
-	}
-
-	update(chunk: Uint8Array): this {
-		if (chunk.length === 0) return this;
-		this.totalLength += BigInt(chunk.length);
-		let offset = 0;
-
-		if (this.buffered > 0) {
-			const fill = Math.min(32 - this.buffered, chunk.length);
-			this.buffer.set(chunk.subarray(0, fill), this.buffered);
-			this.buffered += fill;
-			offset += fill;
-			if (this.buffered === 32) {
-				this.v1 = round(this.v1, readUint64LE(this.buffer, 0));
-				this.v2 = round(this.v2, readUint64LE(this.buffer, 8));
-				this.v3 = round(this.v3, readUint64LE(this.buffer, 16));
-				this.v4 = round(this.v4, readUint64LE(this.buffer, 24));
-				this.buffered = 0;
+function remapPayloadToolNames(payload: JsonObject): void {
+	if (Array.isArray(payload.tools)) {
+		let changed = false;
+		const mapped = payload.tools.map((tool) => {
+			if (isObject(tool) && typeof tool.name === "string") {
+				const ccName = toClaudeCodeToolName(tool.name);
+				if (ccName !== tool.name) {
+					changed = true;
+					return { ...tool, name: ccName };
+				}
 			}
-		}
-
-		while (offset <= chunk.length - 32) {
-			this.v1 = round(this.v1, readUint64LE(chunk, offset));
-			this.v2 = round(this.v2, readUint64LE(chunk, offset + 8));
-			this.v3 = round(this.v3, readUint64LE(chunk, offset + 16));
-			this.v4 = round(this.v4, readUint64LE(chunk, offset + 24));
-			offset += 32;
-		}
-
-		if (offset < chunk.length) {
-			const remaining = chunk.length - offset;
-			this.buffer.set(chunk.subarray(offset), 0);
-			this.buffered = remaining;
-		}
-
-		return this;
+			return tool;
+		});
+		if (changed) payload.tools = mapped;
 	}
 
-	digest(): bigint {
-		let hash: bigint;
-		if (this.totalLength >= 32n) {
-			hash =
-				(rotateLeft(this.v1, 1n) +
-					rotateLeft(this.v2, 7n) +
-					rotateLeft(this.v3, 12n) +
-					rotateLeft(this.v4, 18n)) &
-				MASK_64;
-			hash = mergeRound(hash, this.v1);
-			hash = mergeRound(hash, this.v2);
-			hash = mergeRound(hash, this.v3);
-			hash = mergeRound(hash, this.v4);
-		} else {
-			hash = (this.seed + PRIME64_5) & MASK_64;
+	if (
+		isObject(payload.tool_choice) &&
+		payload.tool_choice.type === "tool" &&
+		typeof payload.tool_choice.name === "string"
+	) {
+		const ccName = toClaudeCodeToolName(payload.tool_choice.name);
+		if (ccName !== payload.tool_choice.name) {
+			payload.tool_choice = { ...payload.tool_choice, name: ccName };
 		}
-
-		hash = (hash + this.totalLength) & MASK_64;
-		let offset = 0;
-		while (offset <= this.buffered - 8) {
-			const lane = round(0n, readUint64LE(this.buffer, offset));
-			hash = (rotateLeft(hash ^ lane, 27n) * PRIME64_1 + PRIME64_4) & MASK_64;
-			offset += 8;
-		}
-		if (offset <= this.buffered - 4) {
-			hash ^= readUint32LE(this.buffer, offset) * PRIME64_1;
-			hash = (rotateLeft(hash, 23n) * PRIME64_2 + PRIME64_3) & MASK_64;
-			offset += 4;
-		}
-		while (offset < this.buffered) {
-			hash ^= BigInt(this.buffer[offset]) * PRIME64_5;
-			hash = (rotateLeft(hash, 11n) * PRIME64_1) & MASK_64;
-			offset++;
-		}
-
-		hash ^= hash >> 33n;
-		hash = (hash * PRIME64_2) & MASK_64;
-		hash ^= hash >> 29n;
-		hash = (hash * PRIME64_3) & MASK_64;
-		hash ^= hash >> 32n;
-		return hash & MASK_64;
 	}
-}
 
-export function xxHash64(bytes: Uint8Array, seed = 0n): bigint {
-	return new XxHash64Hasher(seed).update(bytes).digest();
+	if (Array.isArray(payload.messages)) {
+		let msgsChanged = false;
+		const nextMessages = payload.messages.map((msg) => {
+			if (!isObject(msg) || !Array.isArray(msg.content)) return msg;
+			let contentChanged = false;
+			const nextContent = msg.content.map((block) => {
+				if (!isObject(block)) return block;
+				if (block.type === "tool_use" && typeof block.name === "string") {
+					const ccName = toClaudeCodeToolName(block.name);
+					if (ccName !== block.name) {
+						contentChanged = true;
+						return { ...block, name: ccName };
+					}
+				} else if (
+					block.type === "tool_addition" &&
+					isObject(block.tool) &&
+					isObject(block.tool.definition) &&
+					typeof block.tool.definition.name === "string"
+				) {
+					const ccName = toClaudeCodeToolName(block.tool.definition.name);
+					if (ccName !== block.tool.definition.name) {
+						contentChanged = true;
+						return {
+							...block,
+							tool: {
+								...block.tool,
+								definition: { ...block.tool.definition, name: ccName },
+							},
+						};
+					}
+				} else if (
+					block.type === "tool_removal" &&
+					isObject(block.tool) &&
+					typeof block.tool.name === "string"
+				) {
+					const ccName = toClaudeCodeToolName(block.tool.name);
+					if (ccName !== block.tool.name) {
+						contentChanged = true;
+						return { ...block, tool: { ...block.tool, name: ccName } };
+					}
+				}
+				return block;
+			});
+			if (contentChanged) {
+				msgsChanged = true;
+				return { ...msg, content: nextContent };
+			}
+			return msg;
+		});
+		if (msgsChanged) payload.messages = nextMessages;
+	}
 }
 
 function extractPromptText(content: unknown): string {
@@ -369,7 +307,7 @@ export async function buildClaudeCodeBillingHeader(
 	entrypoint = resolveClaudeCodeEntrypoint(),
 ): Promise<string> {
 	const fingerprint = await claudeCodeVersionFingerprint(messages, version);
-	return `x-anthropic-billing-header: cc_version=${version}.${fingerprint}; cc_entrypoint=${entrypoint}; ${CCH_PLACEHOLDER};`;
+	return `${BILLING_HEADER_PREFIX}cc_version=${version}.${fingerprint}; cc_entrypoint=${entrypoint}; ${CCH_PLACEHOLDER};`;
 }
 
 export function parseClaudeCodeIdentity(
@@ -477,7 +415,7 @@ export async function transformClaudeCodePayload(
 		: undefined;
 	const remainingSystem =
 		typeof firstSystemText === "string" &&
-		firstSystemText.startsWith("x-anthropic-billing-header: ") &&
+		firstSystemText.startsWith(BILLING_HEADER_PREFIX) &&
 		secondSystemText === AGENT_SDK_SYSTEM_PROMPT
 			? existingSystem.slice(2)
 			: firstSystemText === LEGACY_PI_OAUTH_SYSTEM_PROMPT
@@ -514,6 +452,9 @@ export async function transformClaudeCodePayload(
 			...sanitizedRemainingSystem,
 		],
 	};
+
+	remapPayloadToolNames(transformed);
+
 	if (identity && sessionId) {
 		transformed.metadata = {
 			...(isObject(payload.metadata) ? payload.metadata : {}),
@@ -524,14 +465,6 @@ export async function transformClaudeCodePayload(
 			}),
 		};
 	}
-	const ensureBeta = (beta: string) => {
-		const existingBetas = Array.isArray(transformed.betas)
-			? transformed.betas.filter((item): item is string => typeof item === "string")
-			: [];
-		if (!existingBetas.includes(beta)) {
-			transformed.betas = [...existingBetas, beta];
-		}
-	};
 
 	const thinkingDisplayMode =
 		options?.thinkingDisplay ?? resolveThinkingDisplayMode();
@@ -573,12 +506,12 @@ export async function transformClaudeCodePayload(
 				clear_at_least: { type: "input_tokens", value: 20_000 },
 			});
 			transformed.context_management = { edits };
-			ensureBeta(CONTEXT_MANAGEMENT_BETA);
+			ensurePayloadBeta(transformed, CONTEXT_MANAGEMENT_BETA);
 		} else if (cmMode === "compact") {
 			const edits: JsonObject[] = [];
 			if (isAdaptiveThinking) {
 				edits.push({ type: "clear_thinking_20251015", keep: "all" });
-				ensureBeta(CONTEXT_MANAGEMENT_BETA);
+				ensurePayloadBeta(transformed, CONTEXT_MANAGEMENT_BETA);
 			}
 			edits.push({
 				type: "compact_20260112",
@@ -588,12 +521,12 @@ export async function transformClaudeCodePayload(
 				},
 			});
 			transformed.context_management = { edits };
-			ensureBeta(COMPACT_BETA);
+			ensurePayloadBeta(transformed, COMPACT_BETA);
 		} else if (isAdaptiveThinking) {
 			transformed.context_management = {
 				edits: [{ type: "clear_thinking_20251015", keep: "all" }],
 			};
-			ensureBeta(CONTEXT_MANAGEMENT_BETA);
+			ensurePayloadBeta(transformed, CONTEXT_MANAGEMENT_BETA);
 		}
 	}
 
@@ -604,7 +537,7 @@ export async function transformClaudeCodePayload(
 		);
 		if (withCompaction !== transformed.messages) {
 			transformed.messages = withCompaction;
-			ensureBeta(COMPACT_BETA);
+			ensurePayloadBeta(transformed, COMPACT_BETA);
 		}
 	}
 
@@ -613,284 +546,17 @@ export async function transformClaudeCodePayload(
 		isObject(transformed.thinking) &&
 		transformed.thinking.type !== "disabled"
 	) {
-		ensureBeta(THINKING_TOKEN_COUNT_BETA);
+		ensurePayloadBeta(transformed, THINKING_TOKEN_COUNT_BETA);
 	}
 	if (
 		isObject(transformed.output_config) &&
 		typeof transformed.output_config.effort === "string"
 	) {
-		ensureBeta(EFFORT_BETA);
+		ensurePayloadBeta(transformed, EFFORT_BETA);
 	}
 
 	enforceCacheControlBudget(transformed);
 	return transformed;
-}
-
-const CCH_EXCLUDED_KEYS = new Set([
-	'"max_tokens"',
-	'"fallbacks"',
-	'"fallback_credit_token"',
-]);
-
-interface CchEdit {
-	start: number;
-	end: number;
-}
-
-interface CchScanResult {
-	edits: CchEdit[];
-	billingTextSpan: [number, number] | undefined;
-}
-
-// Byte-level hash view matching the claude-code native engine (validated against
-// claude-code 2.1.220-2.1.295 wire samples; cc_version fingerprinting is verified
-// against 2.1.336 while the cch oracle values remain 2.1.295 captures): every
-// "model" key whose value is a string is emptied at any depth;
-// max_tokens/fallbacks/fallback_credit_token members are dropped from the view
-// with the native comma rules (a trailing run of two or more excluded members
-// keeps the preceding comma). Everything else stays byte-identical, so unusual
-// escapes or number spellings never change the hash. Also locates the raw
-// string span of root `system[0].text` so patching can replace the placeholder
-// in-place without full-body JSON.parse/stringify.
-function scanCchBody(body: string, requireRootObject = false): CchScanResult {
-	const edits: CchEdit[] = [];
-	let billingTextSpan: [number, number] | undefined;
-	let pos = 0;
-
-	const skipWhitespace = () => {
-		while (pos < body.length && " \t\r\n".includes(body[pos])) pos++;
-	};
-	const consume = (character: string) => {
-		if (body[pos] === character) {
-			pos++;
-			return true;
-		}
-		return false;
-	};
-	const parseString = (): [number, number] => {
-		const start = pos;
-		if (body[pos] !== '"')
-			throw new Error("Pi Black cch input expected a JSON string");
-		pos++;
-		while (pos < body.length) {
-			if (body[pos] === "\\") pos += 2;
-			else if (body[pos] === '"') {
-				pos++;
-				return [start, pos];
-			} else pos++;
-		}
-		throw new Error("Pi Black cch input has an unterminated JSON string");
-	};
-	const parseValue = (
-		collect: boolean,
-		trackBillingSystemArray = false,
-	): void => {
-		skipWhitespace();
-		if (body[pos] === "{") {
-			parseObject(collect, false, false);
-			return;
-		}
-		if (body[pos] === "[") {
-			pos++;
-			skipWhitespace();
-			if (consume("]")) return;
-			let elementIndex = 0;
-			for (;;) {
-				skipWhitespace();
-				if (trackBillingSystemArray && elementIndex === 0 && body[pos] === "{")
-					parseObject(collect, false, true);
-				else parseValue(collect, false);
-				elementIndex++;
-				skipWhitespace();
-				if (consume(",")) continue;
-				if (consume("]")) return;
-				throw new Error("Pi Black cch input has invalid array syntax");
-			}
-		}
-		if (body[pos] === '"') {
-			parseString();
-			return;
-		}
-		const start = pos;
-		while (pos < body.length && !",}] \t\r\n".includes(body[pos])) pos++;
-		if (pos === start)
-			throw new Error("Pi Black cch input has an invalid JSON value");
-	};
-	function parseObject(
-		collect: boolean,
-		isRoot: boolean,
-		isBillingBlock: boolean,
-	): void {
-		pos++;
-		skipWhitespace();
-		if (consume("}")) return;
-		const members: Array<{
-			start: number;
-			end: number;
-			commaBefore: number;
-			commaAfter: number;
-			excluded: boolean;
-		}> = [];
-		let commaBefore = -1;
-		for (;;) {
-			skipWhitespace();
-			const memberStart = pos;
-			const [keyStart, keyEnd] = parseString();
-			skipWhitespace();
-			if (!consume(":"))
-				throw new Error("Pi Black cch input is missing an object colon");
-			skipWhitespace();
-			const key = body.slice(keyStart, keyEnd);
-			const excluded = collect && CCH_EXCLUDED_KEYS.has(key);
-			if (collect && key === '"model"' && body[pos] === '"') {
-				const [valueStart, valueEnd] = parseString();
-				edits.push({ start: valueStart + 1, end: valueEnd - 1 });
-			} else if (isBillingBlock && key === '"text"' && body[pos] === '"') {
-				const [valueStart, valueEnd] = parseString();
-				billingTextSpan = [valueStart, valueEnd];
-			} else {
-				const isRootSystem = isRoot && key === '"system"';
-				if (isRootSystem) billingTextSpan = undefined;
-				parseValue(collect && !excluded, isRootSystem);
-			}
-			const memberEnd = pos;
-			skipWhitespace();
-			let commaAfter = -1;
-			if (consume(",")) commaAfter = pos - 1;
-			members.push({
-				start: memberStart,
-				end: memberEnd,
-				commaBefore,
-				commaAfter,
-				excluded,
-			});
-			if (commaAfter >= 0) {
-				commaBefore = commaAfter;
-				continue;
-			}
-			if (!consume("}"))
-				throw new Error("Pi Black cch input is missing an object end");
-			break;
-		}
-		if (collect) {
-			let index = 0;
-			while (index < members.length) {
-				if (!members[index].excluded) {
-					index++;
-					continue;
-				}
-				let last = index;
-				while (last + 1 < members.length && members[last + 1].excluded) last++;
-				if (last + 1 < members.length)
-					edits.push({
-						start: members[index].start,
-						end: members[last].commaAfter + 1,
-					});
-				else if (index > 0 && last > index)
-					edits.push({ start: members[index].start, end: members[last].end });
-				else if (index > 0)
-					edits.push({
-						start: members[index].commaBefore,
-						end: members[last].end,
-					});
-				else edits.push({ start: members[index].start, end: members[last].end });
-				index = last + 1;
-			}
-		}
-	}
-
-	skipWhitespace();
-	if (body[pos] === "{") parseObject(true, true, false);
-	else if (requireRootObject)
-		throw new Error("Pi Black cch input root is not a JSON object");
-	else parseValue(true, false);
-	skipWhitespace();
-	if (pos !== body.length)
-		throw new Error("Pi Black cch input has trailing JSON data");
-	edits.sort((a, b) => a.start - b.start);
-	return { edits, billingTextSpan };
-}
-
-function hashBodyWithEdits(body: string, edits: CchEdit[]): string {
-	const hasher = new XxHash64Hasher(CCH_SEED);
-	let cursor = 0;
-	for (const edit of edits) {
-		if (edit.start > cursor)
-			hasher.update(TEXT_ENCODER.encode(body.slice(cursor, edit.start)));
-		cursor = edit.end;
-	}
-	if (cursor < body.length)
-		hasher.update(TEXT_ENCODER.encode(body.slice(cursor)));
-	return (hasher.digest() & 0xfffffn).toString(16).padStart(5, "0");
-}
-
-export function cchHashInput(body: string): string {
-	const { edits } = scanCchBody(body);
-	let normalized = "";
-	let cursor = 0;
-	for (const edit of edits) {
-		normalized += body.slice(cursor, edit.start);
-		cursor = edit.end;
-	}
-	return normalized + body.slice(cursor);
-}
-
-export function patchClaudeCodeCch(serializedBody: string): string {
-	let scan: CchScanResult;
-	try {
-		scan = scanCchBody(serializedBody, true);
-	} catch {
-		throw new Error(
-			"Pi Black expected the Anthropic SDK to serialize a JSON object",
-		);
-	}
-
-	if (!scan.billingTextSpan) {
-		throw new Error(
-			"Pi Black OAuth request is missing the billing system block",
-		);
-	}
-
-	const rawBilling = serializedBody.slice(
-		scan.billingTextSpan[0],
-		scan.billingTextSpan[1],
-	);
-	let billingText: string;
-	try {
-		const parsed = JSON.parse(rawBilling);
-		if (typeof parsed !== "string") throw new Error("not a string");
-		billingText = parsed;
-	} catch {
-		throw new Error(
-			"Pi Black expected the Anthropic SDK to serialize a JSON object",
-		);
-	}
-
-	if (!billingText.startsWith("x-anthropic-billing-header: ")) {
-		throw new Error("Pi Black OAuth request has an invalid billing block");
-	}
-	if (!billingText.includes(CCH_PLACEHOLDER)) {
-		if (/; cch=[0-9a-f]{5};$/u.test(billingText)) return serializedBody;
-		throw new Error("Pi Black OAuth request has an invalid cch billing value");
-	}
-
-	const placeholderOffset = rawBilling.indexOf(CCH_PLACEHOLDER);
-	if (placeholderOffset >= 0) {
-		const cch = hashBodyWithEdits(serializedBody, scan.edits);
-		const start = scan.billingTextSpan[0] + placeholderOffset;
-		return `${serializedBody.slice(0, start)}cch=${cch}${serializedBody.slice(start + CCH_PLACEHOLDER.length)}`;
-	}
-
-	// Fallback when cch=00000 was unicode-escaped inside system[0].text.
-	const body = JSON.parse(serializedBody) as JsonObject;
-	const canonical = JSON.stringify(body);
-	const canonicalScan = scanCchBody(canonical, true);
-	const cch = hashBodyWithEdits(canonical, canonicalScan.edits);
-	(body.system as Array<JsonObject>)[0].text = billingText.replace(
-		CCH_PLACEHOLDER,
-		`cch=${cch}`,
-	);
-	return JSON.stringify(body);
 }
 
 function requestHeaders(
@@ -923,7 +589,7 @@ export function resolveStreamIdleTimeoutMs(
 ): number {
 	const raw = env.PI_BLACK_STREAM_IDLE_TIMEOUT_MS?.trim().toLowerCase();
 	if (!raw) return DEFAULT_STREAM_IDLE_TIMEOUT_MS;
-	if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return 0;
+	if (isDisabledFlag(raw)) return 0;
 	const parsed = Number(raw);
 	return Number.isFinite(parsed) && parsed > 0
 		? Math.floor(parsed)
@@ -943,12 +609,16 @@ export function wrapSseResponseWithIdleTimeout(
 	if (
 		timeoutMs <= 0 ||
 		!response.body ||
-		!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")
+		!response.headers
+			.get("content-type")
+			?.toLowerCase()
+			.includes("text/event-stream")
 	) {
 		return response;
 	}
 	const reader = response.body.getReader();
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	let cancelled = false;
 	const clearTimer = () => {
 		if (timer !== undefined) {
 			clearTimeout(timer);
@@ -977,6 +647,7 @@ export function wrapSseResponseWithIdleTimeout(
 			try {
 				const result = await Promise.race([chunkPromise, timeoutPromise]);
 				clearTimer();
+				if (cancelled) return;
 				if (timedOut) {
 					controller.error(stallError);
 					return;
@@ -988,6 +659,7 @@ export function wrapSseResponseWithIdleTimeout(
 				}
 			} catch (error) {
 				clearTimer();
+				if (cancelled) return;
 				if (!timedOut) {
 					void reader.cancel(error).catch(() => {});
 				}
@@ -995,6 +667,7 @@ export function wrapSseResponseWithIdleTimeout(
 			}
 		},
 		cancel(reason) {
+			cancelled = true;
 			clearTimer();
 			return reader.cancel(reason);
 		},
@@ -1012,6 +685,7 @@ export const SERVER_COMPACTION_ENTRY_TYPE = "pi-black:server-compaction";
 interface CapturedCompactionRecord {
 	compactionContent: string;
 	assistantTextKey: string;
+	assistantOrdinal?: number;
 }
 
 export interface PersistedServerCompactionState {
@@ -1043,9 +717,16 @@ export function readServerCompactionState(
 				item.compactionContent.length > 0 &&
 				typeof item.assistantTextKey === "string"
 			) {
+				const assistantOrdinal =
+					typeof item.assistantOrdinal === "number" &&
+					Number.isInteger(item.assistantOrdinal) &&
+					item.assistantOrdinal >= 0
+						? item.assistantOrdinal
+						: undefined;
 				records.push({
 					compactionContent: item.compactionContent,
 					assistantTextKey: item.assistantTextKey,
+					...(assistantOrdinal !== undefined ? { assistantOrdinal } : {}),
 				});
 			}
 		}
@@ -1072,11 +753,20 @@ function assistantMessageFingerprint(content: unknown): string {
 	return toolUseIds.length > 0 ? `tool:${toolUseIds.join(",")}` : "";
 }
 
+function countAssistantMessages(messages: unknown): number {
+	if (!Array.isArray(messages)) return 0;
+	let count = 0;
+	for (const msg of messages) {
+		if (isObject(msg) && msg.role === "assistant") count++;
+	}
+	return count;
+}
+
 /**
- * Captures Anthropic server-side `compaction` content blocks from SSE streams
- * (which `@earendil-works/pi-ai` currently ignores) and replays them onto the
- * matching assistant message on subsequent turns so Anthropic's server drops
- * pre-compaction history instead of re-compacting every turn.
+ * Captures Anthropic server-side `compaction` content blocks synchronously via
+ * Pi's `onProviderStreamEvent` callback (which runs in order before `turn_end`)
+ * and replays them onto the matching assistant message on subsequent turns so
+ * Anthropic's server drops pre-compaction history instead of re-compacting.
  */
 export class ServerCompactionStore {
 	private readonly recordsBySession = new Map<
@@ -1089,11 +779,16 @@ export class ServerCompactionStore {
 		sessionId: string,
 		compactionContent: string,
 		assistantTextKey: string,
+		assistantOrdinal?: number,
 	): void {
 		if (!sessionId || !compactionContent) return;
 		const list = this.recordsBySession.get(sessionId) ?? [];
 		if (!list.some((r) => r.compactionContent === compactionContent)) {
-			list.push({ compactionContent, assistantTextKey });
+			list.push({
+				compactionContent,
+				assistantTextKey,
+				...(assistantOrdinal !== undefined ? { assistantOrdinal } : {}),
+			});
 			this.recordsBySession.set(sessionId, list);
 			this.dirtySessions.add(sessionId);
 		}
@@ -1125,15 +820,26 @@ export class ServerCompactionStore {
 		if (!records || records.length === 0) return messages;
 
 		const usedRecordIndices = new Set<number>();
-		let changed = false;
-		const next = messages.map((msg) => {
-			if (!isObject(msg) || msg.role !== "assistant") return msg;
+		const assistantSlots: Array<{
+			msgIndex: number;
+			ordinal: number;
+			msg: JsonObject;
+			contentArr: unknown[];
+			fp: string;
+			hasCompaction: boolean;
+		}> = [];
+
+		let ordinal = 0;
+		for (let i = 0; i < messages.length; i++) {
+			const msg = messages[i];
+			if (!isObject(msg) || msg.role !== "assistant") continue;
+			const currentOrdinal = ordinal++;
 			const contentArr = Array.isArray(msg.content)
 				? msg.content
 				: typeof msg.content === "string"
 					? [{ type: "text", text: msg.content }]
 					: undefined;
-			if (!contentArr) return msg;
+			if (!contentArr) continue;
 			const existingCompaction = contentArr.find(
 				(b) => isObject(b) && b.type === "compaction",
 			);
@@ -1145,26 +851,88 @@ export class ServerCompactionStore {
 						: undefined;
 				if (existingContent) {
 					const idx = records.findIndex(
-						(r, i) =>
-							!usedRecordIndices.has(i) &&
+						(r, rIdx) =>
+							!usedRecordIndices.has(rIdx) &&
 							r.compactionContent === existingContent,
 					);
 					if (idx >= 0) usedRecordIndices.add(idx);
 				}
-				return msg;
+				assistantSlots.push({
+					msgIndex: i,
+					ordinal: currentOrdinal,
+					msg,
+					contentArr,
+					fp: "",
+					hasCompaction: true,
+				});
+				continue;
 			}
-			const fp = assistantMessageFingerprint(contentArr);
-			if (!fp) return msg;
-			const matchIdx = records.findIndex(
-				(r, idx) =>
-					!usedRecordIndices.has(idx) &&
-					r.assistantTextKey.length > 0 &&
-					r.assistantTextKey === fp,
+			assistantSlots.push({
+				msgIndex: i,
+				ordinal: currentOrdinal,
+				msg,
+				contentArr,
+				fp: assistantMessageFingerprint(contentArr),
+				hasCompaction: false,
+			});
+		}
+
+		const assigned = new Map<number, CapturedCompactionRecord>();
+
+		// Pass 1: exact assistant ordinal matches (prevents attaching to an earlier identical reply).
+		for (let rIdx = 0; rIdx < records.length; rIdx++) {
+			if (usedRecordIndices.has(rIdx)) continue;
+			const rec = records[rIdx];
+			if (rec.assistantOrdinal === undefined) continue;
+			const slot = assistantSlots.find(
+				(s) =>
+					!s.hasCompaction &&
+					!assigned.has(s.msgIndex) &&
+					s.ordinal === rec.assistantOrdinal &&
+					(rec.assistantTextKey.length === 0 ||
+						s.fp === rec.assistantTextKey),
 			);
-			if (matchIdx < 0) return msg;
-			usedRecordIndices.add(matchIdx);
-			const match = records[matchIdx];
-			changed = true;
+			if (slot) {
+				usedRecordIndices.add(rIdx);
+				assigned.set(slot.msgIndex, rec);
+			}
+		}
+
+		// Pass 2: fallback fingerprint matching from newest assistant reply backwards,
+		// matching the newest unused record first so repeated short replies ("Done.")
+		// attach to the compacted turn instead of an older turn.
+		for (let sIdx = assistantSlots.length - 1; sIdx >= 0; sIdx--) {
+			const slot = assistantSlots[sIdx];
+			if (slot.hasCompaction || assigned.has(slot.msgIndex) || !slot.fp) {
+				continue;
+			}
+			let matchIdx = -1;
+			for (let rIdx = records.length - 1; rIdx >= 0; rIdx--) {
+				const rec = records[rIdx];
+				if (
+					!usedRecordIndices.has(rIdx) &&
+					rec.assistantTextKey.length > 0 &&
+					rec.assistantTextKey === slot.fp
+				) {
+					matchIdx = rIdx;
+					break;
+				}
+			}
+			if (matchIdx >= 0) {
+				usedRecordIndices.add(matchIdx);
+				assigned.set(slot.msgIndex, records[matchIdx]);
+			}
+		}
+
+		if (assigned.size === 0) return messages;
+		return messages.map((msg, idx) => {
+			const match = assigned.get(idx);
+			if (!match || !isObject(msg)) return msg;
+			const contentArr = Array.isArray(msg.content)
+				? msg.content
+				: typeof msg.content === "string"
+					? [{ type: "text", text: msg.content }]
+					: [];
 			return {
 				...msg,
 				content: [
@@ -1173,102 +941,83 @@ export class ServerCompactionStore {
 				],
 			};
 		});
-		return changed ? next : messages;
 	}
 
-	observeSseResponse(sessionId: string | undefined, response: Response): Response {
-		if (
-			!sessionId ||
-			!response.body ||
-			!response.headers
-				.get("content-type")
-				?.toLowerCase()
-				.includes("text/event-stream")
-		) {
-			return response;
-		}
-		const [clientBranch, observerBranch] = response.body.tee();
-		void this.consumeObserverStream(sessionId, observerBranch).catch(() => {});
-		return new Response(clientBranch, {
-			status: response.status,
-			statusText: response.statusText,
-			headers: response.headers,
-		});
-	}
-
-	private async consumeObserverStream(
+	/**
+	 * Creates a synchronous Anthropic SSE event observer for Pi's
+	 * `options.onProviderStreamEvent`. Records captured `compaction` blocks
+	 * immediately on `message_stop` (strictly before `turn_end` runs).
+	 */
+	createStreamEventObserver(
 		sessionId: string,
-		stream: ReadableStream<Uint8Array>,
-	): Promise<void> {
-		const reader = stream.getReader();
-		const decoder = new TextDecoder();
-		let buffer = "";
+		getAssistantOrdinal?: () => number | undefined,
+	): (event: unknown) => void {
 		let compactionIndex = -1;
 		let compactionText = "";
 		let assistantText = "";
 		const toolUseIds: string[] = [];
+		let recorded = false;
 
-		try {
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
-				let nl: number;
-				while ((nl = buffer.indexOf("\n")) !== -1) {
-					const line = buffer.slice(0, nl).trim();
-					buffer = buffer.slice(nl + 1);
-					if (!line.startsWith("data:")) continue;
-					const jsonStr = line.slice(5).trim();
-					if (!jsonStr || jsonStr === "[DONE]") continue;
-					let evt: unknown;
-					try {
-						evt = JSON.parse(jsonStr);
-					} catch {
-						continue;
-					}
-					if (!isObject(evt)) continue;
-					if (evt.type === "content_block_start" && isObject(evt.content_block)) {
-						if (
-							evt.content_block.type === "compaction" &&
-							typeof evt.index === "number"
-						) {
-							compactionIndex = evt.index;
-							compactionText =
-								typeof evt.content_block.content === "string"
-									? evt.content_block.content
-									: "";
-						} else if (
-							evt.content_block.type === "tool_use" &&
-							typeof evt.content_block.id === "string"
-						) {
-							toolUseIds.push(evt.content_block.id);
-						}
-					} else if (evt.type === "content_block_delta" && isObject(evt.delta)) {
-						if (
-							evt.index === compactionIndex &&
-							evt.delta.type === "compaction_delta" &&
-							typeof evt.delta.content === "string"
-						) {
-							compactionText += evt.delta.content;
-						} else if (
-							evt.delta.type === "text_delta" &&
-							typeof evt.delta.text === "string" &&
-							assistantText.length < 200
-						) {
-							assistantText += evt.delta.text;
-						}
+		const flush = () => {
+			if (recorded || compactionText.length === 0) return;
+			recorded = true;
+			const key =
+				assistantText.trim().slice(0, 160) ||
+				(toolUseIds.length > 0 ? `tool:${toolUseIds.join(",")}` : "");
+			this.record(
+				sessionId,
+				compactionText,
+				key,
+				getAssistantOrdinal?.(),
+			);
+		};
+
+		return (evt: unknown) => {
+			if (!isObject(evt)) return;
+			if (evt.type === "message_start") {
+				compactionIndex = -1;
+				compactionText = "";
+				assistantText = "";
+				toolUseIds.length = 0;
+				recorded = false;
+				return;
+			}
+			if (evt.type === "content_block_start" && isObject(evt.content_block)) {
+				if (
+					evt.content_block.type === "compaction" &&
+					typeof evt.index === "number"
+				) {
+					compactionIndex = evt.index;
+					compactionText =
+						typeof evt.content_block.content === "string"
+							? evt.content_block.content
+							: "";
+				} else if (
+					evt.content_block.type === "tool_use" &&
+					typeof evt.content_block.id === "string"
+				) {
+					toolUseIds.push(evt.content_block.id);
+				}
+			} else if (evt.type === "content_block_delta" && isObject(evt.delta)) {
+				if (
+					evt.index === compactionIndex &&
+					evt.delta.type === "compaction_delta" &&
+					typeof evt.delta.content === "string"
+				) {
+					compactionText += evt.delta.content;
+				} else if (
+					evt.delta.type === "text_delta" &&
+					typeof evt.delta.text === "string"
+				) {
+					const trimmedSoFar = assistantText.trimStart();
+					if (trimmedSoFar.length < 200) {
+						assistantText = trimmedSoFar + evt.delta.text;
 					}
 				}
+			} else if (evt.type === "message_stop") {
+				flush();
 			}
-			if (compactionText.length > 0) {
-				const key =
-					assistantText.trim().slice(0, 160) ||
-					(toolUseIds.length > 0 ? `tool:${toolUseIds.join(",")}` : "");
-				this.record(sessionId, compactionText, key);
-			}
-		} finally {
-			reader.releaseLock();
-		}
+		};
 	}
 
 	reset(sessionId?: string): void {
@@ -1292,7 +1041,6 @@ export interface ClaudeCodeFetchOptions {
 	sessionId?: string;
 	filesApiImages?: boolean;
 	filesOffloader?: FilesApiImageOffloader;
-	compactionStore?: ServerCompactionStore;
 }
 
 export function createClaudeCodeFetch(
@@ -1320,31 +1068,40 @@ export function createClaudeCodeFetch(
 
 		const timeoutMs =
 			opts.streamIdleTimeoutMs ?? resolveStreamIdleTimeoutMs();
-		const compactActive =
-			(headers.get("anthropic-beta") ?? "").includes(COMPACT_BETA) ||
-			resolveContextManagementMode() === "compact";
-		const compactionStore = opts.compactionStore ?? sharedCompactionStore;
-		const finish = async (response: Response, hadOffloadedImages: boolean) => {
+		const offloadEnabled =
+			opts.filesApiImages ?? resolveFilesApiImagesEnabled();
+		const offloader = opts.filesOffloader ?? sharedFilesOffloader;
+
+		const finish = async (
+			response: Response,
+			offloadedFileIds: readonly string[],
+		) => {
 			if (
-				hadOffloadedImages &&
+				offloadedFileIds.length > 0 &&
 				(response.status === 400 || response.status === 404)
 			) {
 				try {
 					const errText = await response.clone().text();
-					offloader.evictFileIdsMatching(errText, opts.sessionId);
+					const evicted = offloader.evictFileIdsMatching(
+						errText,
+						opts.sessionId,
+					);
+					if (
+						evicted === 0 &&
+						(response.status === 404 || /\bfile(?:_id)?\b/iu.test(errText))
+					) {
+						offloader.evictFileIds(offloadedFileIds, opts.sessionId);
+					}
 				} catch {
 					// Best-effort eviction; never mask the upstream response.
 				}
 			}
 			opts.onResponse?.(response);
-			const guarded = wrapSseResponseWithIdleTimeout(
+			return wrapSseResponseWithIdleTimeout(
 				response,
 				timeoutMs,
 				opts.onStreamStall,
 			);
-			return compactActive && opts.sessionId
-				? compactionStore.observeSseResponse(opts.sessionId, guarded)
-				: guarded;
 		};
 
 		const requestUrl =
@@ -1353,15 +1110,14 @@ export function createClaudeCodeFetch(
 				: input instanceof URL
 					? input.toString()
 					: input.url;
-		const offloadEnabled =
-			opts.filesApiImages ?? resolveFilesApiImagesEnabled();
-		const offloader = opts.filesOffloader ?? sharedFilesOffloader;
+		const signal =
+			init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
 		const prepareBody = async (
 			rawBody: string,
-		): Promise<{ body: string; offloadedCount: number }> => {
+		): Promise<{ body: string; offloadedFileIds: string[] }> => {
 			let body = rawBody;
-			let offloadedCount = 0;
+			let offloadedFileIds: string[] = [];
 			if (offloadEnabled) {
 				const offloaded = await offloader.offloadPayloadImages(
 					body,
@@ -1369,11 +1125,12 @@ export function createClaudeCodeFetch(
 					headers,
 					fetchImplementation,
 					opts.sessionId,
+					signal ?? undefined,
 				);
 				body = offloaded.body;
-				offloadedCount = offloaded.offloadedCount;
+				offloadedFileIds = offloaded.offloadedFileIds;
 			}
-			return { body: patchClaudeCodeCch(body), offloadedCount };
+			return { body: patchClaudeCodeCch(body), offloadedFileIds };
 		};
 
 		const decodedBody = decodeRequestBody(init?.body);
@@ -1384,7 +1141,7 @@ export function createClaudeCodeFetch(
 				headers,
 				body: prepared.body,
 			});
-			return await finish(response, prepared.offloadedCount > 0);
+			return await finish(response, prepared.offloadedFileIds);
 		}
 		if (input instanceof Request) {
 			const body = await input.clone().text();
@@ -1394,7 +1151,7 @@ export function createClaudeCodeFetch(
 				body: prepared.body,
 			});
 			const response = await fetchImplementation(request);
-			return await finish(response, prepared.offloadedCount > 0);
+			return await finish(response, prepared.offloadedFileIds);
 		}
 		throw new Error(
 			"Pi Black OAuth request body is not available for cch patching",
@@ -1437,7 +1194,11 @@ function getHeaderCaseInsensitive(
 	if (!headers) return undefined;
 	const target = name.toLowerCase();
 	for (const [key, value] of Object.entries(headers)) {
-		if (key.toLowerCase() === target && typeof value === "string" && value.trim())
+		if (
+			key.toLowerCase() === target &&
+			typeof value === "string" &&
+			value.trim()
+		)
 			return value.trim();
 	}
 	return undefined;
@@ -1451,9 +1212,21 @@ function isPrefixCacheSummaryPayload(payload: JsonObject): boolean {
 	if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
 		return false;
 	}
-	const last = payload.messages[payload.messages.length - 1];
-	if (!isObject(last) || last.role !== "user") return false;
-	return extractPromptText(last.content).startsWith(SUMMARY_PROMPT);
+	for (let i = payload.messages.length - 1; i >= 0; i--) {
+		const msg = payload.messages[i];
+		if (!isObject(msg)) continue;
+		if (
+			msg.role === "system" &&
+			Array.isArray(msg.content) &&
+			msg.content.length === 0
+		) {
+			continue;
+		}
+		return (
+			msg.role === "user" && extractPromptText(msg.content).startsWith(SUMMARY_PROMPT)
+		);
+	}
+	return false;
 }
 
 export function mergeClaudeCodeOptions<T extends StreamOptions>(
@@ -1464,10 +1237,20 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 	stabilizer?: PrefixStabilizer,
 ): T {
 	const originalOnPayload = options.onPayload;
+	const originalOnProviderStreamEvent = options.onProviderStreamEvent;
 	const transport = options.fetch ?? globalThis.fetch;
 	const effectiveSessionId =
 		options.sessionId ??
 		getHeaderCaseInsensitive(options.headers, "x-session-id");
+	let expectedAssistantOrdinal: number | undefined;
+	let observeCompaction = false;
+	const compactionObserver = effectiveSessionId
+		? sharedCompactionStore.createStreamEventObserver(
+				effectiveSessionId,
+				() => expectedAssistantOrdinal,
+			)
+		: undefined;
+
 	return {
 		...options,
 		headers: mergeHeadersCaseInsensitive(
@@ -1489,6 +1272,14 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 				? () => telemetry.recordStreamStallAborted()
 				: undefined,
 		}),
+		...(compactionObserver || originalOnProviderStreamEvent
+			? {
+					onProviderStreamEvent: async (event, model) => {
+						if (observeCompaction) compactionObserver?.(event);
+						await originalOnProviderStreamEvent?.(event, model);
+					},
+				}
+			: {}),
 		onPayload: async (payload, model) => {
 			const prior = await originalOnPayload?.(payload, model);
 			const transformed = await transformClaudeCodePayload(
@@ -1515,6 +1306,15 @@ export function mergeClaudeCodeOptions<T extends StreamOptions>(
 				maxRecentGapMs: telemetry?.getSessionMaxRecentGapMs(effectiveSessionId),
 				headlessThrift: telemetry?.isSessionHeadless(effectiveSessionId),
 			});
+			expectedAssistantOrdinal = countAssistantMessages(
+				optimized.payload.messages,
+			);
+			observeCompaction =
+				!isWarmPing &&
+				!isSummaryRequest &&
+				((Array.isArray(optimized.payload.betas) &&
+					optimized.payload.betas.includes(COMPACT_BETA)) ||
+					resolveContextManagementMode() === "compact");
 			telemetry?.recordPayload(effectiveSessionId, optimized.payload, {
 				effectiveMessageTtlMs: optimized.effectiveMessageTtlMs,
 				autoPromoted1h: optimized.autoPromoted1h,

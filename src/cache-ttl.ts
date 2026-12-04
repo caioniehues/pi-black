@@ -34,11 +34,10 @@ export function currentCacheTtl(
 	return resolveCacheTtlMode(env);
 }
 
-export function setCacheTtl(
-	ttl: CacheTtl,
+export function syncPiCacheRetention(
+	ttl: CacheTtl | undefined,
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
-	env[BLACK_ENV_KEY] = ttl;
 	if (ttl === "1h") {
 		env[PI_ENV_KEY] = "long";
 	} else if (ttl === "5m") {
@@ -46,6 +45,14 @@ export function setCacheTtl(
 	} else {
 		delete env[PI_ENV_KEY];
 	}
+}
+
+export function setCacheTtl(
+	ttl: CacheTtl,
+	env: NodeJS.ProcessEnv = process.env,
+): void {
+	env[BLACK_ENV_KEY] = ttl;
+	syncPiCacheRetention(ttl, env);
 }
 
 export function nextCacheTtlCycle(current: CacheTtl): CacheTtl {
@@ -70,18 +77,61 @@ export function applyCacheTtlStatus(
 	}
 }
 
+export interface CacheTtlController {
+	syncBaseline(): void;
+}
+
 /**
  * Restores any session-saved Anthropic prompt-cache TTL mode (`auto`, `5m`, or
- * `1h`) on session start. Defaults to hybrid `auto` mode (1h on tools+system,
- * 5m on messages auto-promoting to 1h above 25k tokens).
+ * `1h`) on session start and `/tree` navigation, and restores the process
+ * baseline on `session_shutdown` (or when switching to a branch/session without
+ * a saved TTL) so a session-level `/pi-black ttl 1h` never leaks into `/new`
+ * or `/resume` sessions.
  */
 export function registerCacheTtl(
 	pi: ExtensionAPI,
 	env: NodeJS.ProcessEnv = process.env,
-): void {
-	pi.on("session_start", (_event, ctx) => {
+): CacheTtlController {
+	let baselineBlackTtl = env[BLACK_ENV_KEY];
+	let baselinePiRetention = env[PI_ENV_KEY];
+
+	const restoreBaseline = () => {
+		if (baselineBlackTtl === undefined) delete env[BLACK_ENV_KEY];
+		else env[BLACK_ENV_KEY] = baselineBlackTtl;
+		if (baselinePiRetention === undefined) delete env[PI_ENV_KEY];
+		else env[PI_ENV_KEY] = baselinePiRetention;
+	};
+
+	const syncFromBranch = (ctx: {
+		hasUI?: boolean;
+		ui?: { setStatus?(key: string, value: string | undefined): void };
+		sessionManager: { getBranch(): readonly unknown[] };
+	}) => {
 		const saved = readCacheTtl(ctx.sessionManager.getBranch());
-		if (saved) setCacheTtl(saved, env);
+		if (saved) {
+			setCacheTtl(saved, env);
+		} else {
+			restoreBaseline();
+		}
 		applyCacheTtlStatus(ctx, env);
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		syncFromBranch(ctx);
 	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		syncFromBranch(ctx);
+	});
+
+	pi.on("session_shutdown", () => {
+		restoreBaseline();
+	});
+
+	return {
+		syncBaseline() {
+			baselineBlackTtl = env[BLACK_ENV_KEY];
+			baselinePiRetention = env[PI_ENV_KEY];
+		},
+	};
 }

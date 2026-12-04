@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { isDisabledFlag, isObject, type JsonObject } from "./utils.ts";
+import {
+	ensureHeaderBeta,
+	isDisabledFlag,
+	isObject,
+	type JsonObject,
+} from "./utils.ts";
 
 export const FILES_API_BETA = "files-api-2025-04-14";
 export const FILES_API_ENTRY_TYPE = "pi-black:files-api";
@@ -93,58 +98,88 @@ function buildUploadHeaders(sourceHeaders: Headers): Headers {
 		}
 		out.set(k, v);
 	}
-	const existingBeta = out.get("anthropic-beta") ?? "";
-	const betas = new Set(
-		existingBeta
-			.split(",")
-			.map((s) => s.trim())
-			.filter(Boolean),
-	);
-	betas.add(FILES_API_BETA);
-	out.set("anthropic-beta", [...betas].join(","));
+	ensureHeaderBeta(out, FILES_API_BETA);
 	return out;
+}
+
+function resolveScopeBucket(headers: Headers, scopeKey?: string): string {
+	if (scopeKey) return scopeKey;
+	const rawAuth =
+		headers.get("authorization") ?? headers.get("x-api-key") ?? "";
+	const effectiveScope = rawAuth.includes("sk-ant-oat")
+		? (headers.get("x-claude-code-session-id") ??
+			headers.get("x-session-id") ??
+			rawAuth)
+		: rawAuth;
+	const digest = createHash("sha256")
+		.update(effectiveScope)
+		.digest("hex")
+		.slice(0, 16);
+	return `scope:${digest}`;
 }
 
 export interface OffloadImagesResult {
 	body: string;
 	offloadedCount: number;
 	bytesSaved: number;
+	offloadedFileIds: string[];
 }
 
 /**
- * In-memory SHA-256 -> `file_id` cache for offloading base64 image blocks in
+ * Per-session SHA-256 -> `file_id` cache for offloading base64 image blocks in
  * Anthropic `/v1/messages` payloads to the Files API (`files-api-2025-04-14`).
+ * Content hashes exclude `sessionId` so `/fork` sessions inherit parent
+ * `file_id`s directly for Turn-1 prompt-cache parity.
  * Graceful fallback: any upload error leaves the inline base64 intact.
  */
 export class FilesApiImageOffloader {
-	private readonly fileIdByHash = new Map<string, string>();
-	private readonly sessionHashes = new Map<string, Set<string>>();
+	private readonly fileIdByScope = new Map<string, Map<string, string>>();
 	private readonly dirtySessions = new Set<string>();
 	private readonly minBytes: number;
+	private totalCached = 0;
 
 	constructor(minBytes = DEFAULT_MIN_OFFLOAD_BYTES) {
 		this.minBytes = minBytes;
 	}
 
+	private evictOldestIfNeeded(): void {
+		while (this.totalCached >= MAX_CACHED_FILE_IDS) {
+			const firstEntry = this.fileIdByScope.entries().next().value;
+			if (!firstEntry) {
+				this.totalCached = 0;
+				return;
+			}
+			const [scope, map] = firstEntry;
+			const oldestHash = map.keys().next().value;
+			if (oldestHash !== undefined) {
+				map.delete(oldestHash);
+				this.totalCached = Math.max(0, this.totalCached - 1);
+			}
+			if (map.size === 0) {
+				this.fileIdByScope.delete(scope);
+			}
+		}
+	}
+
 	private recordMapping(
+		scope: string,
 		hash: string,
 		fileId: string,
 		sessionId?: string,
 		markDirty = true,
 	): void {
-		if (this.fileIdByHash.size >= MAX_CACHED_FILE_IDS) {
-			const oldest = this.fileIdByHash.keys().next().value;
-			if (oldest !== undefined) this.fileIdByHash.delete(oldest);
+		let map = this.fileIdByScope.get(scope);
+		if (!map) {
+			map = new Map();
+			this.fileIdByScope.set(scope, map);
 		}
-		this.fileIdByHash.set(hash, fileId);
-		if (sessionId) {
-			let set = this.sessionHashes.get(sessionId);
-			if (!set) {
-				set = new Set();
-				this.sessionHashes.set(sessionId, set);
-			}
-			set.add(hash);
-			if (markDirty) this.dirtySessions.add(sessionId);
+		if (!map.has(hash)) {
+			this.evictOldestIfNeeded();
+			this.totalCached++;
+		}
+		map.set(hash, fileId);
+		if (sessionId && markDirty) {
+			this.dirtySessions.add(sessionId);
 		}
 	}
 
@@ -155,7 +190,7 @@ export class FilesApiImageOffloader {
 		if (!sessionId || !state) return;
 		this.reset(sessionId);
 		for (const [hash, fileId] of Object.entries(state.entries)) {
-			this.recordMapping(hash, fileId, sessionId, false);
+			this.recordMapping(sessionId, hash, fileId, sessionId, false);
 		}
 		this.dirtySessions.delete(sessionId);
 	}
@@ -165,43 +200,65 @@ export class FilesApiImageOffloader {
 	): PersistedFilesApiState | undefined {
 		if (!sessionId || !this.dirtySessions.has(sessionId)) return undefined;
 		this.dirtySessions.delete(sessionId);
-		const hashes = this.sessionHashes.get(sessionId);
-		if (!hashes || hashes.size === 0) return { version: 1, entries: {} };
-		const entries: Record<string, string> = {};
-		for (const hash of hashes) {
-			const fileId = this.fileIdByHash.get(hash);
-			if (fileId) entries[hash] = fileId;
-		}
-		return { version: 1, entries };
+		const map = this.fileIdByScope.get(sessionId);
+		if (!map || map.size === 0) return { version: 1, entries: {} };
+		return { version: 1, entries: Object.fromEntries(map.entries()) };
 	}
 
 	evictFileIdsMatching(errorText: string, sessionId?: string): number {
 		if (!errorText) return 0;
 		let evicted = 0;
-		for (const [hash, fileId] of [...this.fileIdByHash.entries()]) {
-			if (errorText.includes(fileId)) {
-				this.fileIdByHash.delete(hash);
-				for (const [sid, hashes] of this.sessionHashes.entries()) {
-					if (hashes.delete(hash)) this.dirtySessions.add(sid);
+		for (const [scope, map] of [...this.fileIdByScope.entries()]) {
+			for (const [hash, fileId] of [...map.entries()]) {
+				if (errorText.includes(fileId)) {
+					map.delete(hash);
+					this.totalCached = Math.max(0, this.totalCached - 1);
+					if (!scope.startsWith("scope:")) this.dirtySessions.add(scope);
+					if (sessionId) this.dirtySessions.add(sessionId);
+					evicted++;
 				}
-				if (sessionId) this.dirtySessions.add(sessionId);
-				evicted++;
 			}
+			if (map.size === 0) this.fileIdByScope.delete(scope);
+		}
+		return evicted;
+	}
+
+	evictFileIds(fileIds: readonly string[], sessionId?: string): number {
+		if (fileIds.length === 0) return 0;
+		const idSet = new Set(fileIds);
+		let evicted = 0;
+		const scopes = sessionId
+			? ([
+					[sessionId, this.fileIdByScope.get(sessionId)],
+				] as Array<[string, Map<string, string> | undefined]>)
+			: [...this.fileIdByScope.entries()];
+		for (const [scope, map] of scopes) {
+			if (!map) continue;
+			for (const [hash, fileId] of [...map.entries()]) {
+				if (idSet.has(fileId)) {
+					map.delete(hash);
+					this.totalCached = Math.max(0, this.totalCached - 1);
+					if (!scope.startsWith("scope:")) this.dirtySessions.add(scope);
+					if (sessionId) this.dirtySessions.add(sessionId);
+					evicted++;
+				}
+			}
+			if (map.size === 0) this.fileIdByScope.delete(scope);
 		}
 		return evicted;
 	}
 
 	reset(sessionId?: string): void {
 		if (!sessionId) {
-			this.fileIdByHash.clear();
-			this.sessionHashes.clear();
+			this.fileIdByScope.clear();
 			this.dirtySessions.clear();
+			this.totalCached = 0;
 			return;
 		}
-		const hashes = this.sessionHashes.get(sessionId);
-		if (hashes) {
-			for (const hash of hashes) this.fileIdByHash.delete(hash);
-			this.sessionHashes.delete(sessionId);
+		const map = this.fileIdByScope.get(sessionId);
+		if (map) {
+			this.totalCached = Math.max(0, this.totalCached - map.size);
+			this.fileIdByScope.delete(sessionId);
 		}
 		this.dirtySessions.delete(sessionId);
 	}
@@ -212,19 +269,35 @@ export class FilesApiImageOffloader {
 		headers: Headers,
 		fetchImpl: FetchFunction,
 		scopeKey?: string,
+		signal?: AbortSignal,
 	): Promise<OffloadImagesResult> {
 		if (!BASE64_TYPE_RE.test(rawBody)) {
-			return { body: rawBody, offloadedCount: 0, bytesSaved: 0 };
+			return {
+				body: rawBody,
+				offloadedCount: 0,
+				bytesSaved: 0,
+				offloadedFileIds: [],
+			};
 		}
 
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(rawBody);
 		} catch {
-			return { body: rawBody, offloadedCount: 0, bytesSaved: 0 };
+			return {
+				body: rawBody,
+				offloadedCount: 0,
+				bytesSaved: 0,
+				offloadedFileIds: [],
+			};
 		}
 		if (!isObject(parsed) || !Array.isArray(parsed.messages)) {
-			return { body: rawBody, offloadedCount: 0, bytesSaved: 0 };
+			return {
+				body: rawBody,
+				offloadedCount: 0,
+				bytesSaved: 0,
+				offloadedFileIds: [],
+			};
 		}
 
 		const targets: Array<{
@@ -235,19 +308,7 @@ export class FilesApiImageOffloader {
 			hash: string;
 		}> = [];
 
-		const rawAuth =
-			headers.get("authorization") ?? headers.get("x-api-key") ?? "";
-		const effectiveScope =
-			scopeKey ||
-			(rawAuth.includes("sk-ant-oat")
-				? (headers.get("x-claude-code-session-id") ??
-					headers.get("x-session-id") ??
-					rawAuth)
-				: rawAuth);
-		const authScope = createHash("sha256")
-			.update(effectiveScope)
-			.digest("hex")
-			.slice(0, 12);
+		const scope = resolveScopeBucket(headers, scopeKey);
 
 		const visitContent = (content: unknown) => {
 			if (!Array.isArray(content)) return;
@@ -264,8 +325,6 @@ export class FilesApiImageOffloader {
 					const rawBytes = Math.floor((data.length * 3) / 4);
 					if (rawBytes >= this.minBytes) {
 						const hash = createHash("sha256")
-							.update(authScope)
-							.update("\0")
 							.update(block.source.media_type)
 							.update("\0")
 							.update(data)
@@ -289,16 +348,23 @@ export class FilesApiImageOffloader {
 		}
 
 		if (targets.length === 0) {
-			return { body: rawBody, offloadedCount: 0, bytesSaved: 0 };
+			return {
+				body: rawBody,
+				offloadedCount: 0,
+				bytesSaved: 0,
+				offloadedFileIds: [],
+			};
 		}
 
 		const filesUrl = resolveFilesEndpoint(requestUrl);
 		const uploadHeaders = buildUploadHeaders(headers);
 		let offloadedCount = 0;
 		let bytesSaved = 0;
+		const offloadedFileIds: string[] = [];
 
 		for (const target of targets) {
-			let fileId = this.fileIdByHash.get(target.hash);
+			if (signal?.aborted) break;
+			let fileId = this.fileIdByScope.get(scope)?.get(target.hash);
 			if (!fileId) {
 				try {
 					const bytes = Buffer.from(target.data, "base64");
@@ -313,13 +379,16 @@ export class FilesApiImageOffloader {
 						method: "POST",
 						headers: uploadHeaders,
 						body: form,
+						...(signal ? { signal } : {}),
 					});
 					if (res.ok) {
 						const json = (await res.json()) as { id?: unknown };
 						if (typeof json.id === "string" && json.id.length > 0) {
 							fileId = json.id;
-							this.recordMapping(target.hash, fileId, scopeKey);
+							this.recordMapping(scope, target.hash, fileId, scopeKey);
 						}
+					} else {
+						void res.body?.cancel().catch(() => {});
 					}
 				} catch {
 					// Graceful fallback: keep inline base64.
@@ -330,27 +399,26 @@ export class FilesApiImageOffloader {
 				target.block.source = { type: "file", file_id: fileId };
 				offloadedCount++;
 				bytesSaved += target.data.length;
+				offloadedFileIds.push(fileId);
 			}
 		}
 
 		if (offloadedCount === 0) {
-			return { body: rawBody, offloadedCount: 0, bytesSaved: 0 };
+			return {
+				body: rawBody,
+				offloadedCount: 0,
+				bytesSaved: 0,
+				offloadedFileIds: [],
+			};
 		}
 
-		const existingBeta = headers.get("anthropic-beta") ?? "";
-		const betas = new Set(
-			existingBeta
-				.split(",")
-				.map((s) => s.trim())
-				.filter(Boolean),
-		);
-		betas.add(FILES_API_BETA);
-		headers.set("anthropic-beta", [...betas].join(","));
+		ensureHeaderBeta(headers, FILES_API_BETA);
 
 		return {
 			body: JSON.stringify(parsed),
 			offloadedCount,
 			bytesSaved,
+			offloadedFileIds,
 		};
 	}
 

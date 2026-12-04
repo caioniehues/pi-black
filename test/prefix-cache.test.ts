@@ -47,7 +47,7 @@ const sampleUsage: Usage = {
 };
 
 describe("prefix-cache compaction core", () => {
-	it("is opt-in by default and merges global, project, and env layers", async () => {
+	it("is enabled by default and merges global, project, and env layers", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-black-pc-"));
 		temporaryDirectories.push(root);
 		const agentDir = join(root, "agent");

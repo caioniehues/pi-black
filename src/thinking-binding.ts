@@ -9,7 +9,12 @@ import {
 } from "./claude-code-protocol.ts";
 import type { PrefixStabilizer } from "./prefix-stabilizer.ts";
 import type { PiBlackTelemetry } from "./telemetry.ts";
-import { isDisabledFlag, isObject as isRecord, stripCacheControl } from "./utils.ts";
+import {
+	BILLING_HEADER_PREFIX,
+	isDisabledFlag,
+	isObject as isRecord,
+	stripCacheControl,
+} from "./utils.ts";
 
 export const BINDING_ENTRY_TYPE = "pi-black:thinking-binding";
 
@@ -114,7 +119,7 @@ function normalizeSystemForFingerprint(
 			out.push(block);
 			continue;
 		}
-		if (i === 0 && block.text.startsWith("x-anthropic-billing-header: ")) {
+		if (i === 0 && block.text.startsWith(BILLING_HEADER_PREFIX)) {
 			// Mask the per-request body checksum so normal message growth does not look
 			// like a system-prompt prefix change, while still detecting cc_version /
 			// entrypoint changes.

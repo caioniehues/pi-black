@@ -1,13 +1,8 @@
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	writeFileSync,
-} from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { isObject } from "./utils.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { CacheTtl } from "./cache-ttl.ts";
+import { syncPiCacheRetention } from "./cache-ttl.ts";
+import { atomicWriteFile, isObject, resolvePiAgentDir } from "./utils.ts";
 
 export type SettingType = "enum" | "boolean" | "number";
 
@@ -259,8 +254,7 @@ export function findSettingSpec(key: string): SettingSpec | undefined {
 export function defaultSettingsPath(
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	const agentDir = env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-	return join(agentDir, "pi-black.json");
+	return join(resolvePiAgentDir(env), "pi-black.json");
 }
 
 function readConfigRoot(filePath: string): Record<string, unknown> {
@@ -297,10 +291,7 @@ export function writeSavedSettings(
 		...root,
 		settings,
 	};
-	mkdirSync(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-	writeFileSync(tmp, `${JSON.stringify(nextRoot, null, 2)}\n`, "utf8");
-	renameSync(tmp, filePath);
+	atomicWriteFile(filePath, `${JSON.stringify(nextRoot, null, 2)}\n`);
 }
 
 export function parseSettingValue(
@@ -358,6 +349,14 @@ function toEnvString(spec: SettingSpec, value: string | boolean | number): strin
 	return String(value);
 }
 
+// Prefix-cache settings are read directly from `pi-black.json` by
+// `loadPrefixCacheConfig` so global settings never shadow project `.pi/pi-black.json`.
+const PREFIX_CACHE_SETTING_KEYS = new Set([
+	"prefixCacheCompaction",
+	"prefixCacheBackground",
+	"prefixCacheBackgroundAt",
+]);
+
 /**
  * Applies saved settings from `~/.pi/agent/pi-black.json` to `env` without
  * overriding variables already explicitly set in the process environment.
@@ -370,17 +369,47 @@ export function applySavedSettingsToEnv(
 	let applied = 0;
 	for (const spec of SETTINGS_SPECS) {
 		if (!(spec.key in saved)) continue;
+		if (PREFIX_CACHE_SETTING_KEYS.has(spec.key)) continue;
 		if (env[spec.envVar] !== undefined) continue;
 		env[spec.envVar] = toEnvString(spec, saved[spec.key]);
+		if (spec.key === "cacheTtl" && env.PI_CACHE_RETENTION === undefined) {
+			syncPiCacheRetention(saved[spec.key] as CacheTtl, env);
+		}
 		applied++;
 	}
 	return applied;
+}
+
+function readLegacyPrefixCacheFallback(
+	filePath: string,
+): Record<string, string | boolean | number> {
+	const root = readConfigRoot(filePath);
+	const section = root.prefixCacheCompaction;
+	const fallback: Record<string, string | boolean | number> = {};
+	if (typeof section === "boolean") {
+		fallback.prefixCacheCompaction = section;
+	} else if (isObject(section)) {
+		if (typeof section.enabled === "boolean") {
+			fallback.prefixCacheCompaction = section.enabled;
+		}
+		if (typeof section.background === "boolean") {
+			fallback.prefixCacheBackground = section.background;
+		}
+		if (
+			typeof section.backgroundAt === "number" &&
+			Number.isFinite(section.backgroundAt)
+		) {
+			fallback.prefixCacheBackgroundAt = section.backgroundAt;
+		}
+	}
+	return fallback;
 }
 
 export function getEffectiveSettingValue(
 	spec: SettingSpec,
 	saved: Record<string, string | boolean | number>,
 	env: NodeJS.ProcessEnv = process.env,
+	legacyFallback?: Record<string, string | boolean | number>,
 ): { value: string | boolean | number; source: "env" | "saved" | "default" } {
 	const envRaw = env[spec.envVar];
 	if (envRaw !== undefined) {
@@ -393,6 +422,9 @@ export function getEffectiveSettingValue(
 	}
 	if (spec.key in saved) {
 		return { value: saved[spec.key], source: "saved" };
+	}
+	if (legacyFallback && spec.key in legacyFallback) {
+		return { value: legacyFallback[spec.key], source: "saved" };
 	}
 	return { value: spec.defaultValue, source: "default" };
 }
@@ -416,7 +448,12 @@ export function updateSavedSetting(
 	const saved = readSavedSettings(filePath);
 	saved[spec.key] = parsed.value;
 	writeSavedSettings(filePath, saved);
-	env[spec.envVar] = toEnvString(spec, parsed.value);
+	if (!PREFIX_CACHE_SETTING_KEYS.has(spec.key)) {
+		env[spec.envVar] = toEnvString(spec, parsed.value);
+		if (spec.key === "cacheTtl") {
+			syncPiCacheRetention(parsed.value as CacheTtl, env);
+		}
+	}
 	return { ok: true, spec, value: parsed.value };
 }
 
@@ -455,9 +492,10 @@ export function formatSettingsSummary(
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
 	const saved = readSavedSettings(filePath);
+	const legacy = readLegacyPrefixCacheFallback(filePath);
 	const lines = [`Pi Black Settings (${filePath}):`];
 	for (const spec of SETTINGS_SPECS) {
-		const eff = getEffectiveSettingValue(spec, saved, env);
+		const eff = getEffectiveSettingValue(spec, saved, env, legacy);
 		const tag = eff.source === "default" ? "" : ` [${eff.source}]`;
 		lines.push(
 			`  ${spec.key}: ${formatSettingValue(eff.value)}${tag} — ${spec.description}`,
@@ -496,10 +534,11 @@ export async function runInteractiveSettingsMenu(
 
 	for (;;) {
 		const saved = readSavedSettings(filePath);
+		const legacy = readLegacyPrefixCacheFallback(filePath);
 		const labelToSpec = new Map<string, SettingSpec>();
 		const options: string[] = [];
 		for (const spec of SETTINGS_SPECS) {
-			const eff = getEffectiveSettingValue(spec, saved, env);
+			const eff = getEffectiveSettingValue(spec, saved, env, legacy);
 			const tag = eff.source === "default" ? "" : ` (${eff.source})`;
 			const label = `${spec.key}: ${formatSettingValue(eff.value)}${tag} — ${spec.description}`;
 			labelToSpec.set(label, spec);
@@ -518,7 +557,7 @@ export async function runInteractiveSettingsMenu(
 
 		const spec = labelToSpec.get(picked);
 		if (!spec) break;
-		const current = getEffectiveSettingValue(spec, saved, env).value;
+		const current = getEffectiveSettingValue(spec, saved, env, legacy).value;
 
 		if (spec.type === "boolean") {
 			const next = !current;

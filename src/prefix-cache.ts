@@ -1,14 +1,10 @@
 import {
 	existsSync,
-	mkdirSync,
 	readdirSync,
 	readFileSync,
-	renameSync,
 	statSync,
 	unlinkSync,
-	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessageEvent, Usage } from "@earendil-works/pi-ai";
 import {
@@ -18,10 +14,12 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+	atomicWriteFile,
 	isDisabledFlag,
 	isEnabledFlag,
 	isObject,
 	type JsonObject,
+	resolvePiAgentDir,
 } from "./utils.ts";
 
 export interface PrefixCacheConfig {
@@ -153,10 +151,36 @@ function readConfigLayer(path: string): Partial<PrefixCacheConfig> | undefined {
 	try {
 		const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
 		if (!isObject(raw)) return undefined;
+		const layer: Partial<PrefixCacheConfig> = {};
+		let hasAny = false;
 		const section = raw.prefixCacheCompaction;
-		if (typeof section === "boolean") return { enabled: section };
-		if (isObject(section)) return section as Partial<PrefixCacheConfig>;
-		return undefined;
+		if (typeof section === "boolean") {
+			layer.enabled = section;
+			hasAny = true;
+		} else if (isObject(section)) {
+			Object.assign(layer, section as Partial<PrefixCacheConfig>);
+			hasAny = true;
+		}
+		// Overlay keys written by `/pi-black settings` (`root.settings`) within this
+		// same config file without letting global settings outrank project config.
+		if (isObject(raw.settings)) {
+			if (typeof raw.settings.prefixCacheCompaction === "boolean") {
+				layer.enabled = raw.settings.prefixCacheCompaction;
+				hasAny = true;
+			}
+			if (typeof raw.settings.prefixCacheBackground === "boolean") {
+				layer.background = raw.settings.prefixCacheBackground;
+				hasAny = true;
+			}
+			if (
+				typeof raw.settings.prefixCacheBackgroundAt === "number" &&
+				Number.isFinite(raw.settings.prefixCacheBackgroundAt)
+			) {
+				layer.backgroundAt = raw.settings.prefixCacheBackgroundAt;
+				hasAny = true;
+			}
+		}
+		return hasAny ? layer : undefined;
 	} catch {
 		return undefined;
 	}
@@ -172,7 +196,7 @@ export function loadPrefixCacheConfig(
 	cwd: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): PrefixCacheConfig {
-	const agentDir = env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+	const agentDir = resolvePiAgentDir(env);
 	const envEnabled = parseEnvToggle(env.PI_BLACK_PREFIX_CACHE_COMPACTION);
 	const envWarmup = parseEnvToggle(env.PI_BLACK_PREFIX_CACHE_WARMUP);
 	const envBackground = parseEnvToggle(env.PI_BLACK_PREFIX_CACHE_BACKGROUND);
@@ -244,6 +268,16 @@ export function isCapturableAnthropicPayload(
 	);
 }
 
+function isTrailingEffortMarker(msg: unknown): boolean {
+	return (
+		isObject(msg) &&
+		msg.role === "system" &&
+		Array.isArray(msg.content) &&
+		msg.content.length === 0 &&
+		isObject(msg.output_config)
+	);
+}
+
 export function assertPrefixPreserved(
 	captured: JsonObject,
 	body: JsonObject,
@@ -266,7 +300,16 @@ export function assertPrefixPreserved(
 			"message count changed beyond the appended instruction",
 		);
 	}
-	for (let index = 0; index < capturedMessages.length; index++) {
+	const hasTrailingEffort =
+		capturedMessages.length > 0 &&
+		isTrailingEffortMarker(capturedMessages[capturedMessages.length - 1]) &&
+		bodyMessages.length > 0 &&
+		JSON.stringify(capturedMessages[capturedMessages.length - 1]) ===
+			JSON.stringify(bodyMessages[bodyMessages.length - 1]);
+	const prefixLength = hasTrailingEffort
+		? capturedMessages.length - 1
+		: capturedMessages.length;
+	for (let index = 0; index < prefixLength; index++) {
 		if (
 			JSON.stringify(capturedMessages[index]) !==
 			JSON.stringify(bodyMessages[index])
@@ -329,6 +372,22 @@ export function captureFileName(sessionId: string): string {
 	return `${sessionId.replace(/[^A-Za-z0-9_-]/gu, "_")}.json`;
 }
 
+const STRIPPED_CAPTURE_KEYS = new Set([
+	"metadata",
+	"authorization",
+	"api_key",
+	"apiKey",
+]);
+
+function stripCaptureMetadata(payload: JsonObject): JsonObject {
+	const sanitized: JsonObject = {};
+	for (const [key, value] of Object.entries(payload)) {
+		if (STRIPPED_CAPTURE_KEYS.has(key)) continue;
+		sanitized[key] = value;
+	}
+	return sanitized;
+}
+
 export function serializeStoredCapture(
 	sessionId: string,
 	capture: { payload: JsonObject; modelKey: string },
@@ -338,7 +397,7 @@ export function serializeStoredCapture(
 		v: 1,
 		sessionId,
 		modelKey: capture.modelKey,
-		payload: capture.payload,
+		payload: stripCaptureMetadata(capture.payload),
 		savedAt: now,
 	};
 	return JSON.stringify(stored);
@@ -385,12 +444,26 @@ export function buildSummaryPayload(
 			: Number.POSITIVE_INFINITY;
 	const resolvedMaxTokens =
 		budget > 0 ? Math.min(maxTokens + budget, capturedMax) : maxTokens;
+	const summaryUserMessage = {
+		role: "user",
+		content: [{ type: "text", text: prompt }],
+	};
+	// Keep trailing empty mid-conversation effort markers after the appended user
+	// message so we never place a `role: "system"` message immediately before a
+	// `role: "user"` message while keeping the cached prefix byte-identical.
+	const hasTrailingEffort =
+		capturedMessages.length > 0 &&
+		isTrailingEffortMarker(capturedMessages[capturedMessages.length - 1]);
+	const messages = hasTrailingEffort
+		? [
+				...capturedMessages.slice(0, -1),
+				summaryUserMessage,
+				capturedMessages[capturedMessages.length - 1],
+			]
+		: [...capturedMessages, summaryUserMessage];
 	const body: JsonObject = {
 		...captured,
-		messages: [
-			...capturedMessages,
-			{ role: "user", content: [{ type: "text", text: prompt }] },
-		],
+		messages,
 		max_tokens: resolvedMaxTokens,
 		stream: true,
 	};
@@ -553,22 +626,18 @@ export function registerAnthropicPrefixCacheCompaction(
 	const pendingWrites = new Map<string, ReturnType<typeof setTimeout>>();
 
 	const captureDir = () =>
-		join(
-			env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"),
-			"cache",
-			"pi-black",
-		);
+		join(resolvePiAgentDir(env), "cache", "pi-black");
 
 	const writeCapture = (sessionId: string) => {
 		pendingWrites.delete(sessionId);
 		const capture = captures.get(sessionId);
 		if (!capture || capture.stale) return;
 		try {
-			const dir = captureDir();
-			mkdirSync(dir, { recursive: true });
-			const file = join(dir, captureFileName(sessionId));
-			writeFileSync(`${file}.tmp`, serializeStoredCapture(sessionId, capture));
-			renameSync(`${file}.tmp`, file);
+			const file = join(captureDir(), captureFileName(sessionId));
+			atomicWriteFile(file, serializeStoredCapture(sessionId, capture), {
+				dirMode: 0o700,
+				fileMode: 0o600,
+			});
 		} catch {
 			// Best effort: missing cache file falls back cleanly.
 		}

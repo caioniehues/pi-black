@@ -380,7 +380,7 @@ describe("injected options.client guard", () => {
 });
 
 describe("cache TTL session toggle", () => {
-	it("defaults to hybrid auto TTL and restores saved session TTL", () => {
+	it("defaults to 5m TTL and restores saved session TTL", () => {
 		const env: NodeJS.ProcessEnv = {};
 		const handlers = new Map<string, (...args: unknown[]) => unknown>();
 		const statuses: Array<[string, string | undefined]> = [];

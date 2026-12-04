@@ -14,11 +14,11 @@ The package reads matching identity values from Claude Code's local state in mem
 
 ## Local cache and telemetry files
 
-Pi Black may write strictly local, credential-free files under `~/.pi/agent/cache/pi-black/` (or `$PI_CODING_AGENT_DIR/cache/pi-black/`):
+Pi Black may write strictly local, owner-only (`0700`/`0600`), credential-free files under `~/.pi/agent/cache/pi-black/` (or `$PI_CODING_AGENT_DIR/cache/pi-black/`):
 
 - `stats.json`: anonymous daily aggregate numeric counters (`requests`, token counts, cache-miss reason counts) for `/pi-black stats`. Contains no prompts, file paths, OAuth tokens, device IDs, or account UUIDs (disable with `PI_BLACK_PERSIST_STATS=0`).
 - `outputs/*.log`: full text of runaway non-`read` tool outputs spilled when exceeding `PI_BLACK_MAX_TOOL_RESULT_CHARS` (pruned automatically after 7 days; disable with `PI_BLACK_MAX_TOOL_RESULT_CHARS=0`).
-- `<session-id>.json` (only when opt-in `PI_BLACK_PREFIX_CACHE_COMPACTION=1` is enabled): last Anthropic request capture with all authentication and identity metadata stripped for `pi -c` prefix-cache compaction (pruned after 14 days; disable with `PI_BLACK_PREFIX_CACHE_PERSIST=0`).
+- `<session-id>.json` (written when built-in prefix-cache compaction and persistence are enabled — on by default): last Anthropic request capture with `metadata` and authentication keys stripped for `pi -c` prefix-cache compaction, saved atomically with `0700`/`0600` permissions (pruned after 14 days; disable persistence with `PI_BLACK_PREFIX_CACHE_PERSIST=0`, or disable the feature with `PI_BLACK_PREFIX_CACHE_COMPACTION=0`).
 
 Rate-limit telemetry reads only Anthropic's non-sensitive `anthropic-ratelimit-*` and `retry-after` response headers and never inspects or retains authorization or cookie headers. Local drift probes (`npm run probe:cc`) run exclusively against an ephemeral `127.0.0.1` mock server inside a temporary isolated `CLAUDE_CONFIG_DIR` with synthetic tokens.
 

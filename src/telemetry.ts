@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import type { WarmPingSnapshot } from "./cache-optimizer.ts";
-import { isObject, type JsonObject, stripCacheControl } from "./utils.ts";
+import {
+	estimateImageTokens,
+	isBillingHeaderBlock,
+	isObject,
+	type JsonObject,
+	stripCacheControl,
+} from "./utils.ts";
 
 export const MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4;
 export const HAIKU_LONG_CONTEXT_WARNING_TOKENS = 85_000;
@@ -142,13 +148,7 @@ function sha256Short(value: unknown): string {
 function stableSystemPrefix(system: unknown): unknown {
 	if (!Array.isArray(system)) return system;
 	// Exclude system[0] when it is the per-request billing header (cc_version/cch).
-	const first = system[0];
-	const rest =
-		isObject(first) &&
-		typeof first.text === "string" &&
-		first.text.startsWith("x-anthropic-billing-header: ")
-			? system.slice(1)
-			: system;
+	const rest = isBillingHeaderBlock(system[0]) ? system.slice(1) : system;
 	return stripCacheControl(rest);
 }
 
@@ -294,6 +294,18 @@ export interface PayloadAudit {
 function estimateTokensFromValue(value: unknown): number {
 	if (value === undefined || value === null) return 0;
 	if (typeof value === "string") return Math.ceil(value.length / 4);
+	if (isObject(value)) {
+		if (value.type === "image") {
+			return estimateImageTokens(value);
+		}
+		if (value.type === "tool_result" && Array.isArray(value.content)) {
+			let sum = 20;
+			for (const sub of value.content) {
+				sum += estimateTokensFromValue(sub);
+			}
+			return sum;
+		}
+	}
 	try {
 		return Math.ceil(JSON.stringify(value).length / 4);
 	} catch {
@@ -481,6 +493,7 @@ export class PiBlackTelemetry {
 	private rateLimits: RateLimitSnapshot | undefined;
 	private lastResponseAt: number | undefined;
 	private lastCacheTtlMs = 5 * 60 * 1000;
+	private lastPayloadRef: JsonObject | undefined;
 	private lastPayloadAudit: PayloadAudit | undefined;
 	private readonly missForensics: Record<CacheMissReason, number> = {
 		"ttl-expired": 0,
@@ -611,7 +624,8 @@ export class PiBlackTelemetry {
 		if (sessionId && meta?.warmPingSnapshot && !meta.isWarmPing) {
 			this.warmPingPins.set(sessionId, meta.warmPingSnapshot);
 		}
-		this.lastPayloadAudit = auditAnthropicPayload(payload);
+		this.lastPayloadRef = payload;
+		this.lastPayloadAudit = undefined;
 		this.turnHadDrift = false;
 		const timing = sessionId
 			? this.getOrCreateSessionTiming(sessionId)
@@ -944,6 +958,52 @@ export class PiBlackTelemetry {
 		return rawPrompt / effectiveUnits;
 	}
 
+	private computeLastPayloadAudit(): PayloadAudit | undefined {
+		if (!this.lastPayloadAudit && this.lastPayloadRef) {
+			this.lastPayloadAudit = auditAnthropicPayload(this.lastPayloadRef);
+			this.lastPayloadRef = undefined;
+		}
+		return this.lastPayloadAudit;
+	}
+
+	getRateLimits(): RateLimitSnapshot | undefined {
+		return this.rateLimits;
+	}
+
+	resetBranchState(
+		sessionId: string,
+		restoredWarmth?: SessionWarmthState,
+	): void {
+		this.driftTracker.clear(sessionId);
+		const timing = this.sessionTiming.get(sessionId);
+		if (timing) {
+			timing.turnHadDrift = false;
+			timing.lastDrift = undefined;
+			timing.pendingDriftAlert = undefined;
+			timing.pendingCompaction = false;
+			if (restoredWarmth) {
+				timing.lastResponseAt = restoredWarmth.lastResponseAt;
+				timing.lastCacheTtlMs = restoredWarmth.lastCacheTtlMs;
+			} else {
+				timing.lastResponseAt = undefined;
+				timing.previousResponseAt = undefined;
+			}
+		} else if (restoredWarmth) {
+			this.restoreWarmth(sessionId, restoredWarmth);
+		}
+		if (restoredWarmth?.warmPingSnapshot) {
+			this.warmPingPins.set(sessionId, restoredWarmth.warmPingSnapshot);
+		} else {
+			this.warmPingPins.delete(sessionId);
+		}
+		if (restoredWarmth?.messageTtlRatcheted) {
+			this.ratchetedSessions.add(sessionId);
+		} else {
+			this.ratchetedSessions.delete(sessionId);
+		}
+		this.sticky1hSessions.delete(sessionId);
+	}
+
 	clearSession(sessionId: string): void {
 		this.driftTracker.clear(sessionId);
 		this.warmPingPins.delete(sessionId);
@@ -952,9 +1012,11 @@ export class PiBlackTelemetry {
 		this.haikuWarnedSessions.delete(sessionId);
 		this.ratchetedSessions.delete(sessionId);
 		this.headlessSessions.delete(sessionId);
+		this.lastPayloadRef = undefined;
 	}
 
 	snapshot(): TelemetrySummary {
+		const lastPayloadAudit = this.computeLastPayloadAudit();
 		return {
 			requests: this.requests,
 			rateLimitedResponses: this.rateLimitedResponses,
@@ -981,9 +1043,7 @@ export class PiBlackTelemetry {
 				? { lastResponseAt: this.lastResponseAt }
 				: {}),
 			lastCacheTtlMs: this.lastCacheTtlMs,
-			...(this.lastPayloadAudit
-				? { lastPayloadAudit: this.lastPayloadAudit }
-				: {}),
+			...(lastPayloadAudit ? { lastPayloadAudit } : {}),
 			missForensics: { ...this.missForensics },
 			...(this.lastMissForensics
 				? { lastMissForensics: this.lastMissForensics }
@@ -1003,18 +1063,17 @@ export class PiBlackTelemetry {
 		now = Date.now(),
 		sessionId?: string,
 	): string | undefined {
-		const snap = this.snapshot();
 		const warmthState = this.getSessionWarmth(sessionId);
 		const parts: string[] = [];
-		if (snap.rateLimits?.fiveHourUtilization !== undefined) {
+		if (this.rateLimits?.fiveHourUtilization !== undefined) {
 			parts.push(
-				`5h:${Math.round(snap.rateLimits.fiveHourUtilization * 100)}%`,
+				`5h:${Math.round(this.rateLimits.fiveHourUtilization * 100)}%`,
 			);
 		}
 		const totalPrompt =
-			snap.inputTokens + snap.cacheReadTokens + snap.cacheWriteTokens;
+			this.inputTokens + this.cacheReadTokens + this.cacheWriteTokens;
 		if (totalPrompt > 0) {
-			const hitPct = Math.round((snap.cacheReadTokens / totalPrompt) * 100);
+			const hitPct = Math.round((this.cacheReadTokens / totalPrompt) * 100);
 			if (warmthState.lastResponseAt !== undefined) {
 				const remaining =
 					warmthState.lastCacheTtlMs - (now - warmthState.lastResponseAt);
