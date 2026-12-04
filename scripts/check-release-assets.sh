@@ -21,6 +21,7 @@ expected=(
     0005-fix-ai-disable-message-threads-for-Claude-Code-OAuth.patch
     0006-fix-ai-match-native-cch-hash-view-and-use-cli-entryp.patch
     0007-fix-ai-update-Claude-Code-protocol-to-2.1.336.patch
+    0008-fix-ai-align-billing-attribution-and-cch-idempotency.patch
     PI_BUILD_INPUTS.env
     BUILD.md
     PROVENANCE.txt

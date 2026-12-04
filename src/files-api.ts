@@ -421,8 +421,4 @@ export class FilesApiImageOffloader {
 			offloadedFileIds,
 		};
 	}
-
-	clear(): void {
-		this.reset();
-	}
 }

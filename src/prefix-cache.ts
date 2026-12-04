@@ -17,6 +17,7 @@ import {
 	atomicWriteFile,
 	isDisabledFlag,
 	isEnabledFlag,
+	isNonOAuthAnthropicContext,
 	isObject,
 	type JsonObject,
 	resolvePiAgentDir,
@@ -734,6 +735,7 @@ export function registerAnthropicPrefixCacheCompaction(
 	pi.on("before_provider_request", (event, ctx) => {
 		const config = resolveConfig(ctx.cwd);
 		if (!config.enabled || !isAnthropicMessagesModel(ctx.model)) return;
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		if (!isCapturableAnthropicPayload(event.payload)) return;
 		const key = modelKey(ctx.model);
 		if (!key) return;
@@ -749,6 +751,7 @@ export function registerAnthropicPrefixCacheCompaction(
 	});
 
 	pi.on("turn_end", (event, ctx) => {
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		const config = resolveConfig(ctx.cwd);
 		if (!config.enabled || !config.background || !isAnthropicMessagesModel(ctx.model))
 			return;
@@ -853,6 +856,7 @@ export function registerAnthropicPrefixCacheCompaction(
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		const config = resolveConfig(ctx.cwd);
 		if (!config.enabled || !isAnthropicMessagesModel(ctx.model)) return;
 
@@ -914,6 +918,13 @@ export function registerAnthropicPrefixCacheCompaction(
 			if (capture) captures.set(sessionId, capture);
 		}
 		if (!capture || capture.stale || capture.modelKey !== key) return;
+		if (
+			capture.leafId &&
+			Array.isArray(event.branchEntries) &&
+			!event.branchEntries.some((entry) => entry.id === capture.leafId)
+		) {
+			return;
+		}
 
 		const budget = summaryTokenBudget(
 			ctx.model?.contextWindow ?? 0,
@@ -987,6 +998,7 @@ export function registerAnthropicPrefixCacheCompaction(
 	});
 
 	pi.on("session_compact", async (event, ctx) => {
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		const config = resolveConfig(ctx.cwd);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const capture = captures.get(sessionId);
@@ -1036,6 +1048,17 @@ export function registerAnthropicPrefixCacheCompaction(
 		} catch {
 			// Best effort: the next real turn will simply prefill normally.
 		}
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		const config = resolveConfig(ctx.cwd);
+		const sessionId = ctx.sessionManager.getSessionId();
+		captures.delete(sessionId);
+		dropStored(sessionId);
+		dropJob(sessionId);
+		warmAborts.get(sessionId)?.abort();
+		warmAborts.delete(sessionId);
+		setStatus(ctx, config, undefined);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {

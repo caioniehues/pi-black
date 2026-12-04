@@ -158,7 +158,10 @@ interface CchScanResult {
 
 // Byte-level hash view matching the claude-code native engine (validated against
 // claude-code 2.1.220-2.1.295 wire samples; cc_version fingerprinting is verified
-// against 2.1.336 while the cch oracle values remain 2.1.295 captures): every
+// against 2.1.336, and the 2.1.336 cch algorithm was confirmed live by capturing
+// native cli first-party requests under `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`
+// and recomputing their cch in-place, while the committed cch oracle fixtures
+// below remain 2.1.295 captures): every
 // "model" key whose value is a string is emptied at any depth;
 // max_tokens/fallbacks/fallback_credit_token members are dropped from the view
 // with the native comma rules (a trailing run of two or more excluded members
@@ -384,7 +387,7 @@ export function patchClaudeCodeCch(serializedBody: string): string {
 		throw new Error("Pi Black OAuth request has an invalid billing block");
 	}
 	if (!billingText.includes(CCH_PLACEHOLDER)) {
-		if (/; cch=[0-9a-f]{5};$/u.test(billingText)) return serializedBody;
+		if (/(?:^|;\s*)cch=[0-9a-f]{5}(?:;|$)/u.test(billingText)) return serializedBody;
 		throw new Error("Pi Black OAuth request has an invalid cch billing value");
 	}
 

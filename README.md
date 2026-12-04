@@ -1,8 +1,8 @@
 # Pi Black
 
-Use your Claude Max (or Pro) subscription with Pi — with full Claude Code 2.1.336 wire parity and automatic prompt-cache, token, and subscription-limit optimizations.
+Use your Claude Max (or Pro) subscription with Pi — with Claude Code 2.1.336-compatible requests and automatic prompt-cache, token, and subscription-limit optimizations.
 
-Pi Black is an unofficial Pi package that routes Anthropic OAuth requests through your Claude subscription usage by reproducing Claude Code 2.1.336 request conventions, while maximizing cache hits and stretching 5-hour / 7-day quota limits. The retained source patch series (`patches/0001`–`0007`) and standalone-binary build system remain available as a fallback.
+Pi Black is an unofficial Pi package that routes Anthropic OAuth requests through your Claude subscription usage by reproducing Claude Code 2.1.336 request conventions, while maximizing cache hits and stretching 5-hour / 7-day quota limits. The retained source patch series (`patches/0001`–`0008`) and standalone-binary build system remain available as a fallback.
 
 This is a fork of [`paoloanzn/pi-black`](https://github.com/paoloanzn/pi-black). Every install command below uses this fork.
 
@@ -55,9 +55,10 @@ The package replaces only the built-in Anthropic provider implementation and tra
 
 ## What it does
 
-### Claude Code 2.1.336 wire parity (`src/claude-code-protocol.ts`)
+### Claude Code 2.1.336 wire compatibility (`src/claude-code-protocol.ts`)
 - **System-block ordering & identity scrubbing**: Emits `system[0]` (`x-anthropic-billing-header`) and `system[1]` (`You are a Claude agent, built on Anthropic's Claude Agent SDK.` with `cache_control` when budget allows), and scrubs only the exact stock Pi/Shuvpi harness identity sentence in remaining system text without altering unrelated `pi` prose or paths.
 - **Prompt-dependent `cc_version` & native `cch`**: Derives the 3-hex `cc_version` suffix from the first non-whitespace user prompt in `payload.messages` (falling back to `context.messages`), uses the interactive `cli` entrypoint by default (avoiding the ~1.8×–2.9× `sdk-cli` 5-hour window multiplier in `anthropics/claude-code#97074`), and computes byte-level seeded XXH64 `cch` checksums in place (emptying string `model` values at any depth and excluding `max_tokens`/`fallbacks`/`fallback_credit_token` with native comma rules).
+- **Native per-turn billing attribution (partial)**: Appends `cc_prompt_id` (fresh v4 uuid), `cc_turn_origin=human`, `cc_prompt_index`, and `cc_turn_index` after `cch` (covered by the `cch` hash). Indexes count human prompts, excluding tool-result continuations; native's exact internal counting is not reconstructable from a single request. Disable with `PI_BLACK_BILLING_ATTRIBUTION=0` to send only `cc_version`/`cc_entrypoint`/`cch`. Native first-party captures also contain `cc_workload`, `cc_is_subagent`, and `cc_prev_req`, which Pi Black does not reconstruct; native `system[1]` also omits `cache_control`, while the large system prompt uses `scope: "global"` (see `VALIDATION.md`).
 - **Thread-less OAuth requests & full headers**: Disables Pi's `message-threads-2026-08-12` on OAuth so every turn retains `system[0]` + `cch`, sends `user-agent`, `x-app: cli`, `x-claude-code-session-id` (with case-insensitive `x-session-id` fallback for warm-up calls), per-request `x-client-request-id`, and incrementing `x-stainless-retry-count` on retries.
 - **Adaptive thinking, betas & tool names**: Defaults adaptive thinking to `display: "summarized"` (configurable to `"omitted"` or `"preserve"`) and `context_management` to Claude Code's `clear_thinking_20251015` (`keep: "all"`), supports Anthropic server-side compaction (`contextManagement: "compact"` via `compact_20260112` + `compact-2026-01-12` beta), attaches matching Claude Code betas (`context-management-2025-06-27`, `extended-cache-ttl-2025-04-11` when using `1h`/`auto`, `thinking-token-count-2026-05-13`, `effort-2025-11-24`), and maps Claude Code 2.1.336 tool names on the wire (including `Agent`, `ListAgents`, `ScheduleWakeup`, `ReportFindings`, `ToolSearch`, `Workflow`).
 - **Live `~/.claude.json` discovery**: Lazily re-checks file metadata so signing into Claude Code after starting Pi is picked up without a restart; never copies, prints, or persists credentials or IDs.
@@ -93,6 +94,7 @@ All core features work out of the box with zero configuration (only `warmMicroco
 | --- | --- | --- |
 | `PI_BLACK_CLAUDE_CODE_VERSION` | `2.1.336` | Override advertised Claude Code semver (invalid values ignored). |
 | `PI_BLACK_CLAUDE_CODE_ENTRYPOINT` | `cli` | Override `cc_entrypoint` (`CLAUDE_CODE_ENTRYPOINT` is intentionally not inherited). |
+| `PI_BLACK_BILLING_ATTRIBUTION` | `1` | Append native per-turn billing attribution (`cc_prompt_id`/`cc_turn_origin`/`cc_prompt_index`/`cc_turn_index`) after `cch`; `0` sends only `cc_version`/`cc_entrypoint`/`cch`. |
 | `PI_BLACK_CONTEXT_WINDOW_CAP` | `400000` | Caps 1M Anthropic models to 400k effective context (scaling Pi auto-compaction, context meter, and background pre-compaction proportionally; `0` = native 1M; `/reload` to apply). |
 | `PI_BLACK_CACHE_TTL` | `5m` | Cache TTL mode: `5m`, `auto`, or `1h`. |
 | `PI_BLACK_AUTO_TTL_THRESHOLD` | `25000` | Prompt token threshold where `auto` promotes `messages` from `5m` to `1h`. |
@@ -147,10 +149,12 @@ All core features work out of the box with zero configuration (only `warmMicroco
 
 ```sh
 npm ci --ignore-scripts
-npm run check          # tsc --noEmit + vitest (15 test files, 138 tests — fake transports & local mocks only)
+npm run check          # tsc --noEmit + vitest (15 test files, 146 tests — fake transports & local mocks only)
 npm run probe:cc       # local-only wire-parity diff against your installed `claude` CLI (isolated temp dir, fake token)
+npm run probe:pi       # real Pi 1.8 AgentSession + Pi Black against a loopback-only fake Anthropic server
+npm run probe:pi -- --audit # additionally assert the fixes for audit regressions
 npm run bench:cache    # offline 25-turn Stock Pi vs. Pi Black cache-hit & quota-mileage simulator
-./scripts/verify.sh    # full CI check: shell/installer tests, secret scan, plugin tests, Pi 1.6.0 patches 0001-0007, Biome lint
+./scripts/verify.sh    # full CI check: shell/installer tests, secret scan, plugin tests, Pi 1.6.0 patches 0001-0008, Biome lint
 ```
 
 Public CI uses fake transports only. It never makes provider requests and requires no credentials.

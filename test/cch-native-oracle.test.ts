@@ -203,6 +203,23 @@ describe("patchClaudeCodeCch against native oracle values", () => {
 		).toMatch(/cch=[0-9a-f]{5};$/u);
 	});
 
+	test("is idempotent on an already-patched native first-party header with fields after cch", () => {
+		// Native 2.1.336 cli first-party main turns append prompt/turn attribution
+		// after cch; re-patching such a body must return it unchanged, not reject it.
+		const body = JSON.stringify({
+			model: "claude-sonnet-4-5",
+			system: [
+				{
+					type: "text",
+					text: "x-anthropic-billing-header: cc_version=2.1.336.b06; cc_entrypoint=cli; cch=16462; cc_prompt_id=a0f3dbf2-69a2-4af0-a3d0-325c28366a17; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;",
+				},
+				{ type: "text", text: AGENT_SDK_SYSTEM_PROMPT },
+			],
+			messages: [{ role: "user", content: "x" }],
+		});
+		expect(patchClaudeCodeCch(body)).toBe(body);
+	});
+
 	test("falls back to canonical JSON when placeholder is unicode-escaped", () => {
 		const escaped =
 			'{"model":"claude-sonnet-4-5","max_tokens":32,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.295.8a8; cc_entrypoint=cli; \\u0063ch=00000;"}],"messages":[{"role":"user","content":"d"}]}';

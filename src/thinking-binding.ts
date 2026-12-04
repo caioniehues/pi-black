@@ -12,6 +12,7 @@ import type { PiBlackTelemetry } from "./telemetry.ts";
 import {
 	BILLING_HEADER_PREFIX,
 	isDisabledFlag,
+	isNonOAuthAnthropicContext,
 	isObject as isRecord,
 	stripCacheControl,
 } from "./utils.ts";
@@ -124,7 +125,7 @@ function normalizeSystemForFingerprint(
 			// like a system-prompt prefix change, while still detecting cc_version /
 			// entrypoint changes.
 			const maskedText = block.text.replace(
-				/; cch=[0-9a-f]{5};$/u,
+				/; cch=[0-9a-f]{5};.*$/u,
 				"; cch=00000;",
 			);
 			out.push({ ...block, text: maskedText });
@@ -272,8 +273,21 @@ export function registerThinkingBinding(
 	env: NodeJS.ProcessEnv = process.env,
 	stabilizer?: PrefixStabilizer,
 ): void {
-	let newestAssistant: number | undefined;
-	let fingerprint: string | undefined;
+	const sessionState = new Map<
+		string,
+		{ newestAssistant?: number; fingerprint?: string }
+	>();
+	const getSessionKey = (ctx: {
+		sessionManager?: { getSessionId?: () => string };
+	}): string => ctx.sessionManager?.getSessionId?.() ?? "__default__";
+	const getState = (key: string) => {
+		let state = sessionState.get(key);
+		if (!state) {
+			state = {};
+			sessionState.set(key, state);
+		}
+		return state;
+	};
 
 	const record = (state: BindingState): void => {
 		if (typeof pi.appendEntry === "function") {
@@ -284,8 +298,10 @@ export function registerThinkingBinding(
 	pi.on("context", (event, ctx) => {
 		if (!resolveThinkingBindingEnabled(env)) return;
 		if (ctx.model?.api !== "anthropic-messages") return;
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		const messages = event.messages as unknown as AgentMessageLike[];
-		newestAssistant = newestAssistantTimestamp(messages);
+		getState(getSessionKey(ctx)).newestAssistant =
+			newestAssistantTimestamp(messages);
 		const state = readBindingState(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);
@@ -299,25 +315,28 @@ export function registerThinkingBinding(
 	pi.on("before_provider_request", (event, ctx) => {
 		if (!resolveThinkingBindingEnabled(env)) return;
 		if (ctx.model?.api !== "anthropic-messages") return;
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		const payload = parseAnthropicPayload(event.payload);
 		if (!payload) return;
 		const sessionId = ctx.sessionManager.getSessionId?.();
+		const s = getState(getSessionKey(ctx));
 		const effectiveSystem = stabilizer
 			? stabilizer.previewEffectiveSystem(sessionId, payload.system, env)
 			: payload.system;
-		fingerprint = fingerprintPrefix(
+		const fingerprint = fingerprintPrefix(
 			{ ...payload, system: effectiveSystem },
 			env,
 		);
+		s.fingerprint = fingerprint;
 		const previous = readBindingState(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);
 		if (previous?.fingerprint === fingerprint) return;
 		const staleThrough = previous
-			? (newestAssistant ?? previous.staleThrough)
+			? (s.newestAssistant ?? previous.staleThrough)
 			: undefined;
 		record({ version: 1, fingerprint, staleThrough });
-		if (!previous || newestAssistant === undefined) return;
+		if (!previous || s.newestAssistant === undefined) return;
 		const result = stripPayloadThinking(payload);
 		if (result.stripped > 0) telemetry?.recordThinkingStripped(result.stripped);
 		return result.payload;
@@ -325,10 +344,12 @@ export function registerThinkingBinding(
 
 	pi.on("message_end", (event, ctx) => {
 		if (!resolveThinkingBindingEnabled(env)) return;
+		if (isNonOAuthAnthropicContext(ctx)) return;
+		const s = sessionState.get(getSessionKey(ctx));
 		if (
 			ctx.model?.api !== "anthropic-messages" ||
-			fingerprint === undefined ||
-			newestAssistant === undefined
+			s?.fingerprint === undefined ||
+			s?.newestAssistant === undefined
 		) {
 			return;
 		}
@@ -338,10 +359,22 @@ export function registerThinkingBinding(
 		);
 		if (
 			previous?.staleThrough !== undefined &&
-			previous.staleThrough >= newestAssistant
+			previous.staleThrough >= s.newestAssistant
 		) {
 			return;
 		}
-		record({ version: 1, fingerprint, staleThrough: newestAssistant });
+		record({
+			version: 1,
+			fingerprint: s.fingerprint,
+			staleThrough: s.newestAssistant,
+		});
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		sessionState.delete(getSessionKey(ctx));
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		sessionState.delete(getSessionKey(ctx));
 	});
 }

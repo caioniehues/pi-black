@@ -47,6 +47,16 @@ describe("thinking-block signature binding", () => {
 				{ type: "text", text: "System prompt" },
 			],
 		};
+		const withAttribution = {
+			...base,
+			system: [
+				{
+					type: "text",
+					text: "x-anthropic-billing-header: cc_version=2.1.336.b06; cc_entrypoint=cli; cch=9f8e7; cc_prompt_id=a0f3dbf2-69a2-4af0-a3d0-325c28366a17; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;",
+				},
+				{ type: "text", text: "System prompt" },
+			],
+		};
 		const differentVersion = {
 			...base,
 			system: [
@@ -63,6 +73,7 @@ describe("thinking-block signature binding", () => {
 		};
 
 		expect(fingerprintPrefix(base)).toBe(fingerprintPrefix(differentCch));
+		expect(fingerprintPrefix(base)).toBe(fingerprintPrefix(withAttribution));
 		expect(fingerprintPrefix(base)).not.toBe(
 			fingerprintPrefix(differentVersion),
 		);

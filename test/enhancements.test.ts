@@ -119,7 +119,43 @@ describe("Part A: Image dedup, vision tokens, and Files API offloading", () => {
 		expect(second).toBeDefined();
 		expect(second.content[0].type).toBe("text");
 		expect(second.content[0].text).toContain("Identical image to earlier codemode result");
-		expect(telemetry.snapshot().duplicateReadsCollapsed).toBe(1);
+		// Image dedup has its own counter and must not inflate read dedup.
+		expect(telemetry.snapshot().duplicateReadsCollapsed).toBe(0);
+		expect(telemetry.snapshot().duplicateImagesCollapsed).toBe(1);
+	});
+
+	it("skips the dedup hook entirely for non-OAuth Anthropic requests", () => {
+		const { pi, emit } = createFakePi();
+		const telemetry = new PiBlackTelemetry();
+		registerMicrocompact(pi, telemetry, {});
+		const ctx = {
+			sessionManager: { getSessionId: () => "apikey-sess" },
+			model: { api: "anthropic-messages" },
+			modelRegistry: { isUsingOAuth: () => false },
+		};
+		const png = makePngBase64(1160, 720, 128);
+		const first = emit(
+			"tool_result",
+			{
+				toolCallId: "tc-1",
+				toolName: "codemode",
+				content: [{ type: "image", mimeType: "image/png", data: png }],
+			},
+			ctx,
+		);
+		const second = emit(
+			"tool_result",
+			{
+				toolCallId: "tc-2",
+				toolName: "Read",
+				content: [{ type: "image", mimeType: "image/png", data: png }],
+			},
+			ctx,
+		);
+		// API-key request: dedup hook is gated off, so the duplicate survives.
+		expect(first).toBeUndefined();
+		expect(second).toBeUndefined();
+		expect(telemetry.snapshot().duplicateImagesCollapsed).toBe(0);
 	});
 
 	it("offloads base64 images via Files API once, caches file_id, and falls back on error", async () => {
@@ -513,7 +549,7 @@ describe("Part C: PrefixStabilizer persistence, CacheWarmer idle cap, subset rea
 				toolCallId: "cm3/2",
 				parentToolCallId: "cm3",
 				toolName: "bash",
-				content: [{ type: "text", text: "\x1b[32m" + "x".repeat(30_000) + "\x1b[0m" }],
+				content: [{ type: "text", text: `\x1b[32m${"x".repeat(30_000)}\x1b[0m` }],
 			}, ctx),
 		).toBeUndefined();
 

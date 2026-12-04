@@ -65,7 +65,7 @@ import {
 	registerThinkingBinding,
 	resolveThinkingBindingEnabled,
 } from "../src/thinking-binding.ts";
-import { isDisabledFlag } from "../src/utils.ts";
+import { isDisabledFlag, isNonOAuthAnthropicContext } from "../src/utils.ts";
 
 const TELEMETRY_STATUS_KEY = "pi-black-telemetry";
 const CACHE_WARM_SUPPRESS_REMAINING_MS = 10 * 60 * 1000;
@@ -131,6 +131,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 		// 3) Cap consecutive unattended warm pings when user is AFK.
 		pi.on("cache_warming_decision", (event, ctx) => {
 			if (event.action !== "warm") return;
+			if (isNonOAuthAnthropicContext(ctx)) return;
 			const rateLimits = telemetry.getRateLimits();
 			if (
 				rateLimits?.fiveHourUtilization !== undefined &&
@@ -223,6 +224,7 @@ export default function piBlack(pi: ExtensionAPI): void {
 		});
 
 		pi.on("turn_end", (event, ctx) => {
+			if (isNonOAuthAnthropicContext(ctx)) return;
 			const message = (
 				event as {
 					message?: {

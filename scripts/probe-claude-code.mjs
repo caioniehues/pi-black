@@ -222,7 +222,7 @@ try {
 	check(
 		"pi-black sends x-client-request-id and patched cch",
 		/^[0-9a-f-]{36}$/u.test(String(pbReq.headers["x-client-request-id"] ?? "")) &&
-			/; cch=[0-9a-f]{5};$/u.test(pbBilling) &&
+			/(?:^|;\s*)cch=[0-9a-f]{5}(?:;|$)/u.test(pbBilling) &&
 			!pbBilling.includes("cch=00000"),
 	);
 

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { WarmPingSnapshot } from "./cache-optimizer.ts";
 import {
-	estimateImageTokens,
+	estimateValueTokens,
 	isBillingHeaderBlock,
 	isObject,
 	type JsonObject,
@@ -291,28 +291,6 @@ export interface PayloadAudit {
 	topTools: Array<{ name: string; tokens: number }>;
 }
 
-function estimateTokensFromValue(value: unknown): number {
-	if (value === undefined || value === null) return 0;
-	if (typeof value === "string") return Math.ceil(value.length / 4);
-	if (isObject(value)) {
-		if (value.type === "image") {
-			return estimateImageTokens(value);
-		}
-		if (value.type === "tool_result" && Array.isArray(value.content)) {
-			let sum = 20;
-			for (const sub of value.content) {
-				sum += estimateTokensFromValue(sub);
-			}
-			return sum;
-		}
-	}
-	try {
-		return Math.ceil(JSON.stringify(value).length / 4);
-	} catch {
-		return 0;
-	}
-}
-
 export function auditAnthropicPayload(payload: JsonObject): PayloadAudit {
 	let toolsTokens = 0;
 	let toolCount = 0;
@@ -336,7 +314,7 @@ export function auditAnthropicPayload(payload: JsonObject): PayloadAudit {
 		toolCount = payload.tools.length;
 		for (const tool of payload.tools) {
 			countCC(tool);
-			const tokens = estimateTokensFromValue(tool);
+			const tokens = estimateValueTokens(tool);
 			toolsTokens += tokens;
 			if (isObject(tool) && typeof tool.name === "string") {
 				toolSizes.push({ name: tool.name, tokens });
@@ -347,23 +325,23 @@ export function auditAnthropicPayload(payload: JsonObject): PayloadAudit {
 	if (Array.isArray(payload.system)) {
 		for (const block of payload.system) {
 			countCC(block);
-			systemTokens += estimateTokensFromValue(block);
+			systemTokens += estimateValueTokens(block);
 		}
 	} else if (typeof payload.system === "string") {
-		systemTokens += estimateTokensFromValue(payload.system);
+		systemTokens += estimateValueTokens(payload.system);
 	}
 
 	if (Array.isArray(payload.messages)) {
 		for (const msg of payload.messages) {
 			if (!isObject(msg)) continue;
 			if (typeof msg.content === "string") {
-				conversationTokens += estimateTokensFromValue(msg.content);
+				conversationTokens += estimateValueTokens(msg.content);
 				continue;
 			}
 			if (!Array.isArray(msg.content)) continue;
 			for (const block of msg.content) {
 				countCC(block);
-				const tokens = estimateTokensFromValue(block);
+				const tokens = estimateValueTokens(block);
 				if (isObject(block) && block.type === "tool_result") {
 					toolResultTokens += tokens;
 				} else if (
@@ -421,6 +399,8 @@ export interface TelemetrySummary {
 	systemMutationsQuarantined: number;
 	duplicateReadsCollapsed: number;
 	duplicateReadsTokensSaved: number;
+	duplicateImagesCollapsed: number;
+	duplicateImagesTokensSaved: number;
 	coldImagesEvicted: number;
 	coldImagesBytesSaved: number;
 	cacheWarmsSuppressed: number;
@@ -469,6 +449,8 @@ export class PiBlackTelemetry {
 	private systemMutationsQuarantined = 0;
 	private duplicateReadsCollapsed = 0;
 	private duplicateReadsTokensSaved = 0;
+	private duplicateImagesCollapsed = 0;
+	private duplicateImagesTokensSaved = 0;
 	private coldImagesEvicted = 0;
 	private coldImagesBytesSaved = 0;
 	private cacheWarmsSuppressed = 0;
@@ -889,10 +871,17 @@ export class PiBlackTelemetry {
 		}
 	}
 
-	recordColdImagesEvicted(count: number, bytesSaved: number): void {
+	recordColdImagesEvicted(
+		count: number,
+		bytesSaved: number,
+		estimatedTokensSaved?: number,
+	): void {
 		if (count > 0) {
 			this.coldImagesEvicted += count;
-			this.pendingSavedTokensForLedger += count * 1_600;
+			this.pendingSavedTokensForLedger +=
+				estimatedTokensSaved !== undefined
+					? Math.max(0, estimatedTokensSaved)
+					: count * 1_600;
 		}
 		if (bytesSaved > 0) this.coldImagesBytesSaved += bytesSaved;
 	}
@@ -901,6 +890,14 @@ export class PiBlackTelemetry {
 		this.duplicateReadsCollapsed++;
 		if (estimatedTokensSaved > 0) {
 			this.duplicateReadsTokensSaved += estimatedTokensSaved;
+			this.pendingSavedTokensForLedger += estimatedTokensSaved;
+		}
+	}
+
+	recordDuplicateImageCollapsed(estimatedTokensSaved: number): void {
+		this.duplicateImagesCollapsed++;
+		if (estimatedTokensSaved > 0) {
+			this.duplicateImagesTokensSaved += estimatedTokensSaved;
 			this.pendingSavedTokensForLedger += estimatedTokensSaved;
 		}
 	}
@@ -1025,6 +1022,8 @@ export class PiBlackTelemetry {
 			systemMutationsQuarantined: this.systemMutationsQuarantined,
 			duplicateReadsCollapsed: this.duplicateReadsCollapsed,
 			duplicateReadsTokensSaved: this.duplicateReadsTokensSaved,
+			duplicateImagesCollapsed: this.duplicateImagesCollapsed,
+			duplicateImagesTokensSaved: this.duplicateImagesTokensSaved,
 			coldImagesEvicted: this.coldImagesEvicted,
 			coldImagesBytesSaved: this.coldImagesBytesSaved,
 			cacheWarmsSuppressed: this.cacheWarmsSuppressed,
@@ -1119,7 +1118,7 @@ export class PiBlackTelemetry {
 			`Pi Black: cc_version=${info.version} · entrypoint=${info.entrypoint} · identity=${info.identityMode}`,
 			`Requests: ${snap.requests} (429s: ${snap.rateLimitedResponses}, stalls: ${snap.streamStallsAborted}) · cache hit: ${hitRate}${mileage} (${snap.cacheReadTokens.toLocaleString()} read / ${totalPrompt.toLocaleString()} prompt)${info.cacheTtl ? ` · ttl=${info.cacheTtl}` : ""}`,
 			`Prefix guard: ${snap.driftEvents} drift event(s)${snap.lastDrift ? ` (last turn ${snap.lastDrift.turn}: ${snap.lastDrift.driftedFields.join(", ")})` : ""} · ${snap.systemMutationsQuarantined} sys updates quarantined · ${snap.breakpointsTrimmed} extra cache_control trimmed · ${snap.thinkingBlocksStripped} stale thinking stripped`,
-			`Savings: microcompact=${snap.microcompactCleared} (~${snap.microcompactTokensSaved.toLocaleString()} tok) · dedup_reads=${snap.duplicateReadsCollapsed} (~${snap.duplicateReadsTokensSaved.toLocaleString()} tok) · spill=${snap.oversizedOutputsSpilled} (~${snap.oversizedOutputsTokensSaved.toLocaleString()} tok) · cold_images=${snap.coldImagesEvicted} · hygiene=~${Math.ceil(snap.toolHygieneCharsSaved / 4).toLocaleString()} tok · warms_suppressed=${snap.cacheWarmsSuppressed} · effort_gov=${snap.effortDowngrades}`,
+			`Savings: microcompact=${snap.microcompactCleared} (~${snap.microcompactTokensSaved.toLocaleString()} tok) · dedup_reads=${snap.duplicateReadsCollapsed} (~${snap.duplicateReadsTokensSaved.toLocaleString()} tok) · dedup_images=${snap.duplicateImagesCollapsed} (~${snap.duplicateImagesTokensSaved.toLocaleString()} tok) · spill=${snap.oversizedOutputsSpilled} (~${snap.oversizedOutputsTokensSaved.toLocaleString()} tok) · cold_images=${snap.coldImagesEvicted} · hygiene=~${Math.ceil(snap.toolHygieneCharsSaved / 4).toLocaleString()} tok · warms_suppressed=${snap.cacheWarmsSuppressed} · effort_gov=${snap.effortDowngrades}`,
 			`Features: prefixCacheCompaction=${info.prefixCacheEnabled ? "on" : "off"} · contextManagement=${cmLabel} · thinkingBinding=${(info.thinkingBindingEnabled ?? true) ? "on" : "off"} · microcompact=${(info.microcompactEnabled ?? true) ? "on" : "off"} · toolHygiene=${(info.toolHygieneEnabled ?? true) ? "on" : "off"}`,
 		];
 		const forensicsParts = (
@@ -1175,7 +1174,7 @@ export class PiBlackTelemetry {
 			);
 		}
 		lines.push(
-			`  session savings: ~${snap.microcompactTokensSaved.toLocaleString()} tok microcompacted (${snap.microcompactCleared}), ~${snap.duplicateReadsTokensSaved.toLocaleString()} tok dup-reads (${snap.duplicateReadsCollapsed}), ${snap.coldImagesEvicted} old images (${Math.round(snap.coldImagesBytesSaved / 1024)} KB), ~${Math.ceil(snap.toolHygieneCharsSaved / 4).toLocaleString()} tok terminal noise`,
+			`  session savings: ~${snap.microcompactTokensSaved.toLocaleString()} tok microcompacted (${snap.microcompactCleared}), ~${snap.duplicateReadsTokensSaved.toLocaleString()} tok dup-reads (${snap.duplicateReadsCollapsed}), ~${snap.duplicateImagesTokensSaved.toLocaleString()} tok dup-images (${snap.duplicateImagesCollapsed}), ${snap.coldImagesEvicted} old images (${Math.round(snap.coldImagesBytesSaved / 1024)} KB), ~${Math.ceil(snap.toolHygieneCharsSaved / 4).toLocaleString()} tok terminal noise`,
 		);
 		if (snap.lastMissForensics) {
 			const detail = snap.lastMissForensics.detail

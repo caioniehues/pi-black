@@ -17,6 +17,7 @@ import {
 	estimateImageTokens,
 	imageBase64Data,
 	isDisabledFlag,
+	isNonOAuthAnthropicContext,
 	isObject as isRecord,
 } from "./utils.ts";
 
@@ -406,6 +407,7 @@ export interface MicrocompactResult<T> {
 	clearedEntries: MicrocompactClearedEntry[];
 	imagesEvicted: number;
 	imageBytesSaved: number;
+	imageTokensSaved: number;
 	charsSaved: number;
 	estimatedTokensSaved: number;
 }
@@ -620,6 +622,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 		clearedEntries,
 		imagesEvicted,
 		imageBytesSaved,
+		imageTokensSaved,
 		charsSaved,
 		estimatedTokensSaved,
 	};
@@ -809,6 +812,7 @@ export function registerMicrocompact(
 	});
 
 	pi.on("tool_result", (event, ctx) => {
+		if (isNonOAuthAnthropicContext(ctx)) return;
 		const toolEvent = event as {
 			toolCallId?: string;
 			parentToolCallId?: string;
@@ -884,11 +888,15 @@ export function registerMicrocompact(
 				if (existingImg) {
 					imageDedupChanged = true;
 					const mime = imageMimeType(block);
-					const tokensSaved = estimateImageTokens(block);
-					telemetry?.recordDuplicateReadCollapsed(tokensSaved);
+					const pointerText = `[Identical image to earlier ${existingImg.toolName} result (${mime}, ~${kb} KB, sha256:${digest.slice(0, 12)}) already in context.]`;
+					const tokensSaved = Math.max(
+						0,
+						estimateImageTokens(block) - Math.ceil(pointerText.length / 4),
+					);
+					telemetry?.recordDuplicateImageCollapsed(tokensSaved);
 					return {
 						type: "text",
-						text: `[Identical image to earlier ${existingImg.toolName} result (${mime}, ~${kb} KB, sha256:${digest.slice(0, 12)}) already in context.]`,
+						text: pointerText,
 					};
 				}
 				sessionImages.set(digest, {
@@ -1055,6 +1063,7 @@ export function registerMicrocompact(
 	pi.on("context", (event, ctx) => {
 		if (!resolveMicrocompactEnabled(env)) return;
 		if (ctx.model?.api !== "anthropic-messages") return;
+		if (isNonOAuthAnthropicContext(ctx)) return;
 
 		const sessionId = ctx.sessionManager.getSessionId();
 		const rawMessages = event.messages as unknown as AgentMessageLike[];
@@ -1169,6 +1178,15 @@ export function registerMicrocompact(
 			result.clearedEntries.length > 0 &&
 			typeof pi.appendEntry === "function"
 		) {
+			const activeToolCallIds = new Set<string>();
+			for (const msg of rawMessages) {
+				if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
+					activeToolCallIds.add(msg.toolCallId);
+				}
+			}
+			for (const id of sessionCleared.keys()) {
+				if (!activeToolCallIds.has(id)) sessionCleared.delete(id);
+			}
 			const persisted: PersistedMicrocompactState = {
 				version: 1,
 				cleared: Object.fromEntries(sessionCleared.entries()),
@@ -1186,6 +1204,7 @@ export function registerMicrocompact(
 			telemetry?.recordColdImagesEvicted(
 				result.imagesEvicted,
 				result.imageBytesSaved,
+				result.imageTokensSaved,
 			);
 		}
 		return { messages: result.messages as typeof event.messages };

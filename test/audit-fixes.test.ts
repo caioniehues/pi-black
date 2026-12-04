@@ -2,6 +2,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	statSync,
 	utimesSync,
@@ -449,6 +450,29 @@ describe("audit regression tests", () => {
 		}
 	});
 
+	it("reset-all clears the legacy top-level prefixCacheCompaction fallback", () => {
+		const tmp = mkdtempSync(join(tmpdir(), "pi-black-settings-"));
+		const cfg = join(tmp, "pi-black.json");
+		try {
+			writeFileSync(
+				cfg,
+				JSON.stringify({
+					settings: { cacheTtl: "1h" },
+					prefixCacheCompaction: { enabled: false },
+				}),
+			);
+			resetSavedSettings(undefined, cfg, {});
+			const summary = formatSettingsSummary(cfg, {});
+			expect(summary).not.toContain("prefixCacheCompaction: off [saved]");
+			expect(summary).toContain("prefixCacheCompaction: on");
+			expect(
+				JSON.parse(readFileSync(cfg, "utf8")).prefixCacheCompaction,
+			).toBeUndefined();
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
 	it("persists and restores Files API mappings and evicts stale file_ids on 404/400", async () => {
 		const offloader1 = new FilesApiImageOffloader(8);
 		const fetchMock = vi
@@ -667,9 +691,10 @@ describe("audit regression tests", () => {
 			preserveUnmodifiedReads: true,
 		});
 		expect(valueRes).toBeDefined();
-		expect(valueRes?.clearedToolCallIds).toEqual(["t2"]);
+		if (!valueRes) return;
+		expect(valueRes.clearedToolCallIds).toEqual(["t2"]);
 
-		const evalRes = evaluateWarmBreakeven(msgs, valueRes!, {
+		const evalRes = evaluateWarmBreakeven(msgs, valueRes, {
 			ttlMs: 5 * 60 * 1000,
 		});
 		expect(evalRes.earliestEditIndex).toBe(3);

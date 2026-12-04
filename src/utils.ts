@@ -48,6 +48,29 @@ export function isDisabledFlag(value: string | undefined): boolean {
 	);
 }
 
+/**
+ * True when a hook must leave the request untouched because Pi Black only
+ * transforms Anthropic OAuth-token requests. Returns false (transform) when the
+ * credential type cannot be resolved, so unit tests with a minimal context keep
+ * exercising the transform logic; a real Pi session always resolves it.
+ */
+export function isNonOAuthAnthropicContext(ctx?: {
+	model?: { api?: unknown } | null;
+	modelRegistry?: { isUsingOAuth?(model: never): boolean } | null;
+}): boolean {
+	if (!ctx) return false;
+	const { model, modelRegistry } = ctx;
+	if (
+		!model ||
+		!modelRegistry ||
+		typeof modelRegistry.isUsingOAuth !== "function"
+	) {
+		return false;
+	}
+	if ((model as { api?: unknown }).api !== "anthropic-messages") return true;
+	return !modelRegistry.isUsingOAuth(model as never);
+}
+
 export function stripCacheControl(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(stripCacheControl);
 	if (!isObject(value)) return value;
@@ -171,4 +194,26 @@ export function estimateImageTokens(block: unknown): number {
 		}
 	}
 	return 1_600;
+}
+
+export function estimateValueTokens(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return Math.ceil(value.length / 4);
+	if (isObject(value)) {
+		if (value.type === "image") {
+			return estimateImageTokens(value);
+		}
+		if (value.type === "tool_result" && Array.isArray(value.content)) {
+			let sum = 20;
+			for (const sub of value.content) {
+				sum += estimateValueTokens(sub);
+			}
+			return sum;
+		}
+	}
+	try {
+		return Math.ceil(JSON.stringify(value).length / 4);
+	} catch {
+		return 0;
+	}
 }

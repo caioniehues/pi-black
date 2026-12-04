@@ -215,6 +215,57 @@ describe("pi-black persistent settings and /pi-black settings command", () => {
 		}
 	});
 
+	it("exposes warmMinReclaimTokens through /pi-black settings and applies it to env", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-black-settings-"));
+		const cfg = join(dir, "pi-black.json");
+		try {
+			expect(findSettingSpec("warmMinReclaimTokens")).toBeDefined();
+			const res = updateSavedSetting("warmMinReclaimTokens", "60000", cfg, {});
+			expect(res.ok).toBe(true);
+			expect(readSavedSettings(cfg).warmMinReclaimTokens).toBe(60_000);
+			const env: NodeJS.ProcessEnv = {};
+			applySavedSettingsToEnv(cfg, env);
+			expect(env.PI_BLACK_WARM_MIN_RECLAIM_TOKENS).toBe("60000");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves a boolean legacy prefix setting when resetting its other fields", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-black-settings-"));
+		const cfg = join(dir, "pi-black.json");
+		try {
+			writeFileSync(cfg, JSON.stringify({ prefixCacheCompaction: false }));
+
+			expect(resetSavedSettings("prefixCacheBackground", cfg, {}).ok).toBe(true);
+			expect(JSON.parse(readFileSync(cfg, "utf8")).prefixCacheCompaction).toBe(false);
+			expect(formatSettingsSummary(cfg, {})).toContain("prefixCacheCompaction: off [saved]");
+
+			expect(resetSavedSettings("prefixCacheBackgroundAt", cfg, {}).ok).toBe(true);
+			expect(JSON.parse(readFileSync(cfg, "utf8")).prefixCacheCompaction).toBe(false);
+
+			expect(resetSavedSettings("prefixCacheCompaction", cfg, {}).ok).toBe(true);
+			expect(JSON.parse(readFileSync(cfg, "utf8")).prefixCacheCompaction).toBeUndefined();
+			expect(formatSettingsSummary(cfg, {})).toContain("prefixCacheCompaction: on");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects empty or whitespace strings for numeric settings instead of coercing to 0", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-black-settings-"));
+		const cfg = join(dir, "pi-black.json");
+		try {
+			expect(updateSavedSetting("streamIdleTimeoutMs", "", cfg, {}).ok).toBe(false);
+			expect(updateSavedSetting("contextWindowCap", "   ", cfg, {}).ok).toBe(false);
+			expect(
+				formatSettingsSummary(cfg, { PI_BLACK_STREAM_IDLE_TIMEOUT_MS: "" }),
+			).toContain("streamIdleTimeoutMs: 90000");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("caps 1M Anthropic models to 400k by default and scales compaction thresholds proportionally", () => {
 		const prevCap = process.env.PI_BLACK_CONTEXT_WINDOW_CAP;
 		delete process.env.PI_BLACK_CONTEXT_WINDOW_CAP;

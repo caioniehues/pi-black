@@ -301,13 +301,38 @@ export async function claudeCodeVersionFingerprint(
 	return bytesToHex(new Uint8Array(digest)).slice(0, 3);
 }
 
+export function resolveBillingAttributionEnabled(
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	return !isDisabledFlag(env.PI_BLACK_BILLING_ATTRIBUTION);
+}
+
 export async function buildClaudeCodeBillingHeader(
 	messages: readonly (Message | JsonObject)[],
 	version = resolveClaudeCodeVersion(),
 	entrypoint = resolveClaudeCodeEntrypoint(),
+	env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
 	const fingerprint = await claudeCodeVersionFingerprint(messages, version);
-	return `${BILLING_HEADER_PREFIX}cc_version=${version}.${fingerprint}; cc_entrypoint=${entrypoint}; ${CCH_PLACEHOLDER};`;
+	const header = `${BILLING_HEADER_PREFIX}cc_version=${version}.${fingerprint}; cc_entrypoint=${entrypoint}; ${CCH_PLACEHOLDER};`;
+	if (!resolveBillingAttributionEnabled(env)) return header;
+	let userPrompts = 0;
+	for (const message of messages) {
+		if (!isObject(message) || message.role !== "user") continue;
+		const content = message.content;
+		const toolResultOnly =
+			Array.isArray(content) &&
+			content.every((block) => isObject(block) && block.type === "tool_result");
+		if (!toolResultOnly) userPrompts++;
+	}
+	if (userPrompts <= 0) return header;
+	// Native 2.1.336 first-party main turns append per-turn attribution after
+	// cch: a fresh v4 prompt id, the turn origin (human for cli, sdk for sdk-cli),
+	// and prompt/turn indexes. Native's exact index counting is tied to its own
+	// request lifecycle and is not reconstructable from the request alone, so the
+	// indexes track the user-turn count (see README). cch covers these bytes.
+	const turnOrigin = entrypoint.startsWith("sdk") ? "sdk" : "human";
+	return `${header} cc_prompt_id=${crypto.randomUUID()}; cc_turn_origin=${turnOrigin}; cc_prompt_index=${userPrompts}; cc_turn_index=${userPrompts};`;
 }
 
 export function parseClaudeCodeIdentity(

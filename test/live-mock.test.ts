@@ -254,10 +254,16 @@ describe("Live-mock end-to-end Anthropic OAuth wire compatibility", () => {
 		}>;
 		expect(system).toHaveLength(3);
 		const expectedCch = expectedCchForWireBody(req.rawBody);
-		expect(system[0]).toEqual({
-			type: "text",
-			text: `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=${expectedCch};`,
-		});
+		expect(system[0].type).toBe("text");
+		expect(system[0].cache_control).toBeUndefined();
+		expect(system[0].text).toMatch(
+			/ cc_prompt_id=[0-9a-f-]{36}; cc_turn_origin=human; cc_prompt_index=\d+; cc_turn_index=\d+;$/,
+		);
+		expect(
+			system[0].text.startsWith(
+				`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=${expectedCch};`,
+			),
+		).toBe(true);
 		expect(system[1]).toEqual({
 			type: "text",
 			text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
@@ -533,9 +539,15 @@ describe("Live-mock end-to-end Anthropic OAuth wire compatibility", () => {
 		const req2 = requests[1];
 		const req3 = requests[2];
 
-		expect((req2.json.system as Array<{ text: string }>)[0].text).toBe(
-			`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=${expectedCchForWireBody(req2.rawBody)};`,
+		const req2Billing = (req2.json.system as Array<{ text: string }>)[0].text;
+		expect(req2Billing).toMatch(
+			/ cc_prompt_id=[0-9a-f-]{36}; cc_turn_origin=human; cc_prompt_index=\d+; cc_turn_index=\d+;$/,
 		);
+		expect(
+			req2Billing.startsWith(
+				`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=${expectedCchForWireBody(req2.rawBody)};`,
+			),
+		).toBe(true);
 		expect((req2.json.system as Array<unknown>).slice(1)).toEqual(
 			(req1.json.system as Array<unknown>).slice(1),
 		);

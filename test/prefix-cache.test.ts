@@ -366,6 +366,146 @@ describe("prefix-cache compaction extension hooks", () => {
 		handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
 	});
 
+	it("skips background, compaction, and warm-up hooks for API-key sessions", async () => {
+		const handlers = new Map<string, (...args: unknown[]) => unknown>();
+		const pi = {
+			on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
+				handlers.set(event, handler);
+			}),
+		} as unknown as ExtensionAPI;
+		registerAnthropicPrefixCacheCompaction(pi, () => ({
+			...DEFAULT_PREFIX_CACHE_CONFIG,
+			enabled: true,
+			background: true,
+			warmup: true,
+			persist: false,
+		}));
+
+		let usingOAuth = true;
+		const streamSimple = vi.fn(() => {
+			async function* events(): AsyncIterable<AssistantMessageEvent> {
+				yield { type: "text_delta", contentIndex: 0, delta: "summary", partial: {} as never };
+				yield {
+					type: "done",
+					reason: "stop",
+					message: { stopReason: "stop", usage: sampleUsage } as never,
+				};
+			}
+			return events();
+		});
+		const ctx = {
+			cwd: "/tmp",
+			model: {
+				id: "claude-opus-5-5",
+				provider: "anthropic",
+				api: "anthropic-messages",
+				baseUrl: "https://api.anthropic.com",
+				contextWindow: 200_000,
+			},
+			modelRegistry: { isUsingOAuth: () => usingOAuth, streamSimple },
+			getContextUsage: () => ({ tokens: 150_000 }),
+			sessionManager: {
+				getSessionId: () => "auth-switch",
+				getEntries: () => [],
+				getLeafId: () => "leaf-1",
+				getEntry: (id: string) => id === "reply-1" ? { id, parentId: "leaf-1" } : undefined,
+			},
+			ui: { notify: vi.fn(), setStatus: vi.fn() },
+		} as unknown as ExtensionContext;
+
+		handlers.get("before_provider_request")?.(
+			{
+				type: "before_provider_request",
+				payload: {
+					model: "claude-opus-5-5",
+					max_tokens: 16_000,
+					system: [{ type: "text", text: "System" }],
+					messages: [{ role: "user", content: "Hello" }],
+				},
+			},
+			ctx,
+		);
+
+		usingOAuth = false;
+		handlers.get("turn_end")?.({ type: "turn_end", messageEntryId: "reply-1" }, ctx);
+		const compacted = await handlers.get("session_before_compact")?.(
+			{
+				type: "session_before_compact",
+				reason: "threshold",
+				willRetry: false,
+				signal: new AbortController().signal,
+				branchEntries: [],
+				preparation: { firstKeptEntryId: "entry-1", tokensBefore: 150_000 },
+			},
+			ctx,
+		);
+		await handlers.get("session_compact")?.(
+			{ type: "session_compact", fromExtension: false, reason: "threshold", willRetry: false },
+			ctx,
+		);
+
+		expect(compacted).toBeUndefined();
+		expect(streamSimple).not.toHaveBeenCalled();
+	});
+
+	it("does not load a persisted OAuth capture for API-key compaction", async () => {
+		const root = await mkdtemp(join(tmpdir(), "pi-black-pc-auth-"));
+		temporaryDirectories.push(root);
+		const sessionId = "api-key-session";
+		const cacheDir = join(root, "cache", "pi-black");
+		await mkdir(cacheDir, { recursive: true });
+		await writeFile(
+			join(cacheDir, captureFileName(sessionId)),
+			serializeStoredCapture(sessionId, {
+				modelKey: "anthropic|https://api.anthropic.com|claude-opus-5-5",
+				payload: {
+					model: "claude-opus-5-5",
+					max_tokens: 16_000,
+					system: [{ type: "text", text: "System" }],
+					messages: [{ role: "user", content: "history" }],
+				},
+			}),
+		);
+
+		const handlers = new Map<string, (...args: unknown[]) => unknown>();
+		registerAnthropicPrefixCacheCompaction(
+			{
+				on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler),
+			} as unknown as ExtensionAPI,
+			() => ({ ...DEFAULT_PREFIX_CACHE_CONFIG, enabled: true, persist: true, warmup: false }),
+			{ PI_CODING_AGENT_DIR: root },
+		);
+		const streamSimple = vi.fn();
+		const ctx = {
+			cwd: root,
+			model: {
+				id: "claude-opus-5-5",
+				provider: "anthropic",
+				api: "anthropic-messages",
+				baseUrl: "https://api.anthropic.com",
+				contextWindow: 200_000,
+			},
+			modelRegistry: { isUsingOAuth: () => false, streamSimple },
+			sessionManager: { getSessionId: () => sessionId, getEntries: () => [], getLeafId: () => null },
+			ui: { notify: vi.fn(), setStatus: vi.fn() },
+		} as unknown as ExtensionContext;
+
+		const result = await handlers.get("session_before_compact")?.(
+			{
+				type: "session_before_compact",
+				reason: "manual",
+				willRetry: false,
+				signal: new AbortController().signal,
+				branchEntries: [],
+				preparation: { firstKeptEntryId: "entry-1", tokensBefore: 120_000 },
+			},
+			ctx,
+		);
+
+		expect(result).toBeUndefined();
+		expect(streamSimple).not.toHaveBeenCalled();
+	});
+
 	it("persists captures across session shutdown and supports background pre-summarization", async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-black-bg-"));
 		temporaryDirectories.push(root);

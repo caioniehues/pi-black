@@ -48,7 +48,7 @@ On Claude Pro/Max, **output tokens (including `thinking`) burn the 5-hour window
 
 1. **Turn-aware dynamic `effort` (0% cache invalidation)**
    - Verified in Pi 1.6.0: `output_config.effort` sits *after* message `cache_control`, so changing it per turn never busts the prompt cache.
-   - Currently `src/cache-optimizer.ts` only lowers `effort` when 5h utilization >= `75%`.
+   - Currently `src/cache-optimizer.ts` only lowers `effort` when 5h utilization >= `80%` (`DEFAULT_EFFORT_GOVERNOR_THRESHOLD = 0.8`, configurable via `PI_BLACK_EFFORT_GOVERNOR_THRESHOLD`).
    - Automatically stepping `effort` down on mechanical turns (short confirmations, tool-retry loops, simple bash follow-ups) while keeping `high`/`max` for complex user prompts saves substantial 5h quota with zero cache penalty.
 2. **Idle-cap on `CacheWarmer` pings**
    - Currently `extensions/pi-black.ts` only suppresses warming pings when 5h quota >= `85%` or TTL > `10m`.
@@ -108,7 +108,7 @@ Empirically tested on `claude-sonnet-4-6` against live Pro/Max OAuth (`api.anthr
 
 > **Implication:** Both **Files API image offloading** (100% prompt-cache parity verified, solving the 6.92 MB / 72.6% base64 image upload bloat) and **server-side compaction (`compact_20260112`)** are empirically proven on Pro/Max OAuth.
 
-## 8. Implementation Status (Verified with `npm run check` — 14/14 files, 106/106 tests)
+## 8. Implementation Status (Verified with `npm run check` — 15/15 files, 146/146 tests)
 
 - **Part A (Implemented):**
   - Ingestion-time byte-identical image deduplication across all tools (`dedupImages`, default `true`) in `src/microcompact.ts`.

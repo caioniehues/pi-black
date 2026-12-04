@@ -132,6 +132,14 @@ export const SETTINGS_SPECS: readonly SettingSpec[] = [
 		description: "Prune stale tool outputs even while cache is warm once >=40k tokens are reclaimable",
 	},
 	{
+		key: "warmMinReclaimTokens",
+		envVar: "PI_BLACK_WARM_MIN_RECLAIM_TOKENS",
+		type: "number",
+		defaultValue: 40_000,
+		min: 1,
+		description: "Minimum reclaimable tokens before a warm microcompaction sweep runs",
+	},
+	{
 		key: "dedupReads",
 		envVar: "PI_BLACK_DEDUP_READS",
 		type: "boolean",
@@ -322,7 +330,13 @@ export function parseSettingValue(
 		};
 	}
 
-	const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+	const trimmed = typeof raw === "number" ? "" : String(raw).trim();
+	const num =
+		typeof raw === "number"
+			? raw
+			: trimmed.length === 0
+				? Number.NaN
+				: Number(trimmed);
 	if (!Number.isFinite(num)) {
 		return {
 			ok: false,
@@ -457,6 +471,37 @@ export function updateSavedSetting(
 	return { ok: true, spec, value: parsed.value };
 }
 
+function clearLegacyPrefixCacheFallback(
+	filePath: string,
+	keys?: readonly string[],
+): void {
+	const root = readConfigRoot(filePath);
+	if (root.prefixCacheCompaction === undefined) return;
+	const section = root.prefixCacheCompaction;
+	if (
+		keys !== undefined &&
+		typeof section === "boolean" &&
+		!keys.includes("prefixCacheCompaction")
+	) {
+		return;
+	}
+	if (keys === undefined || !isObject(section)) {
+		delete root.prefixCacheCompaction;
+	} else {
+		const fieldByKey: Record<string, string> = {
+			prefixCacheCompaction: "enabled",
+			prefixCacheBackground: "background",
+			prefixCacheBackgroundAt: "backgroundAt",
+		};
+		for (const key of keys) {
+			const field = fieldByKey[key];
+			if (field) delete section[field];
+		}
+		if (Object.keys(section).length === 0) delete root.prefixCacheCompaction;
+	}
+	atomicWriteFile(filePath, `${JSON.stringify(root, null, 2)}\n`);
+}
+
 export function resetSavedSettings(
 	key?: string,
 	filePath = defaultSettingsPath(),
@@ -472,6 +517,9 @@ export function resetSavedSettings(
 		delete env[spec.envVar];
 		if (spec.key === "cacheTtl") delete env.PI_CACHE_RETENTION;
 		writeSavedSettings(filePath, saved);
+		if (PREFIX_CACHE_SETTING_KEYS.has(spec.key)) {
+			clearLegacyPrefixCacheFallback(filePath, [spec.key]);
+		}
 		return { ok: true, resetKeys: [spec.key] };
 	}
 	for (const spec of SETTINGS_SPECS) {
@@ -479,6 +527,7 @@ export function resetSavedSettings(
 	}
 	delete env.PI_CACHE_RETENTION;
 	writeSavedSettings(filePath, {});
+	clearLegacyPrefixCacheFallback(filePath);
 	return { ok: true, resetKeys: SETTINGS_SPECS.map((s) => s.key) };
 }
 

@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context, Message } from "@earendil-works/pi-ai";
+import type { JsonObject } from "../src/utils.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	buildClaudeCodeBillingHeader,
@@ -67,10 +68,50 @@ describe("Claude Code protocol", () => {
 		expect(
 			await buildClaudeCodeBillingHeader(
 				promptMessages("Reply with exactly: PROBE_OK"),
+				undefined,
+				undefined,
+				{ PI_BLACK_BILLING_ATTRIBUTION: "0" },
 			),
 		).toBe(
 			`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
 		);
+		// Default: append native cli first-party per-turn attribution after cch.
+		expect(
+			await buildClaudeCodeBillingHeader(
+				promptMessages("Reply with exactly: PROBE_OK"),
+				undefined,
+				undefined,
+				{},
+			),
+		).toMatch(
+			new RegExp(
+				`^x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}\\.b06; cc_entrypoint=cli; cch=00000; cc_prompt_id=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;$`,
+			),
+		);
+	});
+
+	it("counts human prompts without counting tool-result continuations", async () => {
+		const messages: Array<Message | JsonObject> = [
+			{ role: "user", content: "Take a screenshot", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "tool-1", name: "screenshot", input: {} }],
+				timestamp: 2,
+			},
+			{
+				role: "user",
+				content: [{ type: "tool_result", tool_use_id: "tool-1", content: "done" }],
+				timestamp: 3,
+			},
+		];
+		expect(
+			await buildClaudeCodeBillingHeader(messages, undefined, undefined, {}),
+		).toMatch(/cc_prompt_index=1; cc_turn_index=1;$/u);
+
+		messages.push({ role: "user", content: "Now summarize it", timestamp: 4 });
+		expect(
+			await buildClaudeCodeBillingHeader(messages, undefined, undefined, {}),
+		).toMatch(/cc_prompt_index=2; cc_turn_index=2;$/u);
 	});
 
 	it("discovers and validates identity from Claude Code state without exposing it", async () => {
@@ -115,10 +156,15 @@ describe("Claude Code protocol", () => {
 			{ deviceId, accountUuid },
 		);
 		const system = payload.system as Array<Record<string, unknown>>;
-		expect(system[0]).toEqual({
-			type: "text",
-			text: `x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
-		});
+		expect(system[0].type).toBe("text");
+		expect(system[0].text as string).toMatch(
+			/ cc_prompt_id=[0-9a-f-]{36}; cc_turn_origin=human; cc_prompt_index=\d+; cc_turn_index=\d+;$/,
+		);
+		expect(
+			(system[0].text as string).startsWith(
+				`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
+			),
+		).toBe(true);
 		expect(system[1]).toEqual({
 			type: "text",
 			text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
@@ -156,7 +202,14 @@ describe("Claude Code protocol", () => {
 			undefined,
 			undefined,
 		);
-		expect(second.system).toEqual(first.system);
+		// Billing block carries a fresh cc_prompt_id per build; the rest is stable
+		// and must not be duplicated by the retained-source path.
+		expect((second.system as unknown[]).slice(1)).toEqual(
+			(first.system as unknown[]).slice(1),
+		);
+		expect((second.system as Array<{ text: string }>)[0].text).toMatch(
+			/^x-anthropic-billing-header: .* cc_prompt_id=[0-9a-f-]{36}; /,
+		);
 	});
 
 	it("omits identity metadata when Claude Code state is unavailable", async () => {
@@ -372,9 +425,14 @@ describe("Claude Code protocol", () => {
 			{ deviceId, accountUuid },
 		);
 		const system = payload.system as Array<{ type: string; text: string }>;
-		expect(system[0].text).toBe(
-			`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
+		expect(system[0].text).toMatch(
+			/ cc_prompt_id=[0-9a-f-]{36}; cc_turn_origin=human; cc_prompt_index=\d+; cc_turn_index=\d+;$/,
 		);
+		expect(
+			system[0].text.startsWith(
+				`x-anthropic-billing-header: cc_version=${CLAUDE_CODE_VERSION}.b06; cc_entrypoint=cli; cch=00000;`,
+			),
+		).toBe(true);
 		expect(system[2]).toEqual({
 			type: "text",
 			text: "Plain string system prompt",

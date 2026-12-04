@@ -378,7 +378,7 @@ describe("warm-cache breakeven microcompaction", () => {
 		} as unknown as ExtensionAPI;
 
 		const telemetry = new PiBlackTelemetry();
-		let now = 5_000_000;
+		const now = 5_000_000;
 		registerMicrocompact(
 			fakePi,
 			telemetry,

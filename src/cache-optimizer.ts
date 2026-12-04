@@ -6,7 +6,7 @@ import {
 	AGENT_SDK_SYSTEM_PROMPT,
 	BILLING_HEADER_PREFIX,
 	ensurePayloadBeta,
-	estimateImageTokens,
+	estimateValueTokens,
 	isDisabledFlag,
 	isEnabledFlag,
 	isObject,
@@ -89,28 +89,6 @@ export function resolveAnchorBreakpointEnabled(
 	env: NodeJS.ProcessEnv = process.env,
 ): boolean {
 	return !isDisabledFlag(env.PI_BLACK_ANCHOR_BREAKPOINT);
-}
-
-function estimateValueTokens(value: unknown): number {
-	if (value === undefined || value === null) return 0;
-	if (typeof value === "string") return Math.ceil(value.length / 4);
-	if (isObject(value)) {
-		if (value.type === "image") {
-			return estimateImageTokens(value);
-		}
-		if (value.type === "tool_result" && Array.isArray(value.content)) {
-			let sum = 20;
-			for (const sub of value.content) {
-				sum += estimateValueTokens(sub);
-			}
-			return sum;
-		}
-	}
-	try {
-		return Math.ceil(JSON.stringify(value).length / 4);
-	} catch {
-		return 0;
-	}
 }
 
 /** Rough char/4 + PNG-IHDR vision token estimate used for auto-TTL threshold decisions. */
