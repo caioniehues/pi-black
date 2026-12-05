@@ -14,6 +14,10 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
+	parseAnthropicPayload,
+	stripPayloadThinking,
+} from "./thinking-binding.ts";
+import {
 	atomicWriteFile,
 	isDisabledFlag,
 	isEnabledFlag,
@@ -476,9 +480,17 @@ export function buildWarmupPayload(
 	captured: JsonObject,
 	built: JsonObject,
 ): JsonObject {
+	// Compaction replaces older turns with a summary, invalidating every kept
+	// assistant message's thinking signature. Strip those stale thinking blocks
+	// before warming so the warmed prefix matches Turn N's clean post-compaction
+	// payload without triggering prefix_binding_mismatch.
+	const parsedBuilt = parseAnthropicPayload(built);
+	const warmupMessages = parsedBuilt
+		? stripPayloadThinking(parsedBuilt).payload.messages
+		: built.messages;
 	const body: JsonObject = {
 		...captured,
-		messages: built.messages,
+		messages: warmupMessages,
 		max_tokens: 1,
 		stream: built.stream ?? true,
 	};

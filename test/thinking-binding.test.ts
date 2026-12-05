@@ -289,6 +289,193 @@ describe("thinking-block signature binding", () => {
 			),
 		).toBeUndefined();
 	});
+
+	it("marks kept pre-compaction assistant thinking blocks stale on session_compact", () => {
+		const handlers = new Map<string, (...args: unknown[]) => unknown>();
+		const branch: Array<{ type: string; customType?: string; data?: unknown; message?: unknown }> =
+			[];
+		const telemetry = new PiBlackTelemetry();
+		const fakePi = {
+			on: (name: string, fn: (...args: unknown[]) => unknown) => {
+				handlers.set(name, fn);
+			},
+			appendEntry: (customType: string, data: unknown) => {
+				branch.push({ type: "custom", customType, data });
+			},
+		} as unknown as ExtensionAPI;
+
+		registerThinkingBinding(fakePi, telemetry, {});
+		const ctx = {
+			model: { api: "anthropic-messages" },
+			sessionManager: {
+				getSessionId: () => "compact-sess",
+				getBranch: () => branch,
+			},
+		};
+
+		const keptAsst = {
+			role: "assistant",
+			timestamp: 250,
+			content: [
+				{ type: "thinking", thinking: "pre-compact-thought", signature: "old" },
+				{ type: "text", text: "kept reply" },
+			],
+		};
+		// Establish baseline fingerprint before compaction
+		handlers.get("context")?.({ messages: [keptAsst] }, ctx);
+		handlers.get("before_provider_request")?.(
+			{
+				payload: {
+					system: [{ type: "text", text: "sys-v1" }],
+					tools: [{ name: "Read" }],
+					messages: [{ role: "user", content: "hi" }],
+				},
+			},
+			ctx,
+		);
+		// Compaction happens while keeping keptAsst
+		branch.push({ type: "message", message: keptAsst });
+		handlers.get("session_compact")?.({}, ctx);
+
+		// Next turn's context must immediately strip keptAsst's pre-compaction thinking!
+		const ctxResult = handlers.get("context")?.(
+			{
+				messages: [
+					{ role: "user", content: "<summary>compacted</summary>" },
+					keptAsst,
+				],
+			},
+			ctx,
+		) as { messages: Array<{ content: unknown[] }> } | undefined;
+		expect(ctxResult).toBeDefined();
+		expect(ctxResult?.messages[1]?.content).toEqual([
+			{ type: "text", text: "kept reply" },
+		]);
+	});
+
+	it("strips only from the earliest mismatched path onward in message_end (preserving earlier cached thinking)", () => {
+		const handlers = new Map<string, (...args: unknown[]) => unknown>();
+		const branch: Array<{ type: string; customType?: string; data?: unknown }> =
+			[];
+		const telemetry = new PiBlackTelemetry();
+		const fakePi = {
+			on: (name: string, fn: (...args: unknown[]) => unknown) => {
+				handlers.set(name, fn);
+			},
+			appendEntry: (customType: string, data: unknown) => {
+				branch.push({ type: "custom", customType, data });
+			},
+		} as unknown as ExtensionAPI;
+
+		registerThinkingBinding(fakePi, telemetry, {});
+		const ctx = {
+			model: { api: "anthropic-messages" },
+			sessionManager: {
+				getSessionId: () => "path-aware-sess",
+				getBranch: () => branch,
+			},
+		};
+
+		const asst1 = {
+			role: "assistant",
+			timestamp: 100,
+			content: [
+				{ type: "thinking", thinking: "old-valid", signature: "s1" },
+				{ type: "text", text: "r1" },
+			],
+		};
+		const asst2 = {
+			role: "assistant",
+			timestamp: 200,
+			content: [
+				{ type: "thinking", thinking: "mismatched", signature: "s2" },
+				{ type: "text", text: "r2" },
+			],
+		};
+		const asst3 = {
+			role: "assistant",
+			timestamp: 300,
+			content: [
+				{ type: "thinking", thinking: "turn-n-reply", signature: "s3" },
+				{ type: "text", text: "r3" },
+			],
+		};
+
+		// Turn N: context has asst1 and asst2; outgoing payload places them at indices 1 and 3.
+		handlers.get("context")?.(
+			{
+				messages: [
+					{ role: "user", content: "u1" },
+					asst1,
+					{ role: "user", content: "u2" },
+					asst2,
+					{ role: "user", content: "u3" },
+				],
+			},
+			ctx,
+		);
+		handlers.get("before_provider_request")?.(
+			{
+				payload: {
+					system: [{ type: "text", text: "sys" }],
+					tools: [{ name: "Read" }],
+					messages: [
+						{ role: "user", content: "u1" },
+						{ role: "assistant", content: asst1.content },
+						{ role: "user", content: "u2" },
+						{ role: "assistant", content: asst2.content },
+						{ role: "user", content: "u3" },
+					],
+				},
+			},
+			ctx,
+		);
+
+		// Anthropic reports ONLY messages.3.content.0 mismatched (asst2, NOT asst1!)
+		handlers.get("message_end")?.(
+			{
+				message: {
+					...asst3,
+					diagnostics: [
+						{
+							type: "anthropic_input_transformations",
+							details: {
+								transformations: [
+									{
+										type: "thinking_dropped",
+										path: "messages.3.content.0",
+										reason: "prefix_binding_mismatch",
+									},
+								],
+							},
+						},
+					],
+				},
+			},
+			ctx,
+		);
+
+		// Turn N+1: asst1 MUST keep its thinking (cache preserved!),
+		// while asst2 AND asst3 (to prevent chain reaction) are stripped.
+		const nextCtx = handlers.get("context")?.(
+			{
+				messages: [
+					{ role: "user", content: "u1" },
+					asst1,
+					{ role: "user", content: "u2" },
+					asst2,
+					{ role: "user", content: "u3" },
+					asst3,
+				],
+			},
+			ctx,
+		) as { messages: Array<{ content: unknown[] }> } | undefined;
+
+		expect(nextCtx).toBeDefined();
+		expect(nextCtx?.messages[1]?.content).toEqual(asst1.content);
+		expect(nextCtx?.messages[3]?.content).toEqual([{ type: "text", text: "r2" }]);
+		expect(nextCtx?.messages[5]?.content).toEqual([{ type: "text", text: "r3" }]);
+	});
 });
 
 describe("stock Pi harness identity scrubbing", () => {

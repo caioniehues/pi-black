@@ -441,4 +441,113 @@ describe("warm-cache breakeven microcompaction", () => {
 			bigRes.messages[1].content[0].text,
 		);
 	});
+
+	it("strips downstream thinking blocks on the same turn microcompact clears toolResults and replays identically", () => {
+		const handlers = new Map<string, (...args: unknown[]) => unknown>();
+		const branch: Array<{ type: string; customType: string; data: unknown }> = [];
+		const fakePi = {
+			on: (name: string, fn: (...args: unknown[]) => unknown) => {
+				handlers.set(name, fn);
+			},
+			appendEntry: (customType: string, data: unknown) => {
+				branch.push({ type: "custom", customType, data });
+			},
+		} as unknown as ExtensionAPI;
+
+		const telemetry = new PiBlackTelemetry();
+		let now = 1_000_000;
+		registerMicrocompact(
+			fakePi,
+			telemetry,
+			{ PI_BLACK_MICROCOMPACT: "1" },
+			() => now,
+		);
+
+		const agentMessages: Array<Record<string, unknown>> = [];
+		for (let i = 1; i <= 6; i++) {
+			agentMessages.push(
+				{ role: "user", content: [{ type: "text", text: `Prompt ${i}` }] },
+				{
+					role: "assistant",
+					timestamp: i * 1000,
+					content: [
+						{ type: "thinking", thinking: `think-${i}`, signature: `sig-${i}` },
+						{
+							type: "toolCall",
+							id: `tc_${i}`,
+							name: "bash",
+							arguments: { command: `cmd ${i}` },
+						},
+					],
+				},
+				{
+					role: "toolResult",
+					toolCallId: `tc_${i}`,
+					toolName: "bash",
+					content: [{ type: "text", text: "X".repeat(2_000) }],
+				},
+			);
+		}
+		const ctx = {
+			model: { api: "anthropic-messages" },
+			sessionManager: {
+				getSessionId: () => "mc-think-sess",
+				getBranch: () => branch,
+			},
+		};
+
+		// Turn 1 establishes warm cache
+		telemetry.recordResponse(200, new Headers(), now, "mc-think-sess");
+		const runContext = (msgs: Array<Record<string, unknown>>) => {
+			const cloned = structuredClone(msgs);
+			const res = handlers.get("context")?.(
+				{ type: "context", messages: cloned },
+				ctx,
+			) as { messages?: Array<Record<string, unknown>> } | undefined;
+			return res?.messages ?? cloned;
+		};
+
+		// Turn 2 (cold): clears tc_1 and tc_2 (indices 2 and 5).
+		// Assistant #1 (index 1, BEFORE index 2) must KEEP thinking.
+		// Assistants #2..#6 (indices 4, 7, 10, 13, 16, AFTER index 2) must have thinking STRIPPED on Turn 2!
+		now += 6 * 60 * 1000;
+		const turn2 = runContext(agentMessages);
+		telemetry.recordResponse(200, new Headers(), now, "mc-think-sess");
+
+		expect(
+			(turn2[1].content as Array<{ type: string }>).map((b) => b.type),
+		).toEqual(["thinking", "toolCall"]);
+		for (const idx of [4, 7, 10, 13, 16]) {
+			expect(
+				(turn2[idx].content as Array<{ type: string }>).map((b) => b.type),
+			).toEqual(["toolCall"]);
+		}
+
+		// Turn 3 (warm, 10s later): new assistant #7 appended with fresh thinking.
+		// Replay must keep #1 and #7 thinking intact, and keep #2..#6 thinking stripped!
+		now += 10_000;
+		const turn3Input = [
+			...agentMessages,
+			{
+				role: "assistant",
+				timestamp: 7000,
+				content: [
+					{ type: "thinking", thinking: "think-7", signature: "sig-7" },
+					{ type: "text", text: "done" },
+				],
+			},
+		];
+		const turn3 = runContext(turn3Input);
+		expect(
+			(turn3[1].content as Array<{ type: string }>).map((b) => b.type),
+		).toEqual(["thinking", "toolCall"]);
+		for (const idx of [4, 7, 10, 13, 16]) {
+			expect(
+				(turn3[idx].content as Array<{ type: string }>).map((b) => b.type),
+			).toEqual(["toolCall"]);
+		}
+		expect(
+			(turn3[18].content as Array<{ type: string }>).map((b) => b.type),
+		).toEqual(["thinking", "text"]);
+	});
 });

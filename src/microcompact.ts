@@ -89,6 +89,7 @@ interface NestedCallLike {
 
 interface AgentMessageLike {
 	role?: string;
+	timestamp?: number;
 	toolCallId?: string;
 	toolName?: string;
 	isError?: boolean;
@@ -306,6 +307,62 @@ export interface MicrocompactClearedEntry {
 export interface PersistedMicrocompactState {
 	version: 1;
 	cleared: Record<string, { tombstone?: string; evictImages?: boolean }>;
+	thinkingStripRanges?: Array<[number, number]>;
+}
+
+export function readMicrocompactThinkingRanges(
+	branch: readonly unknown[],
+): Array<[number, number]> {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (
+			!isRecord(entry) ||
+			entry.type !== "custom" ||
+			entry.customType !== MICROCOMPACT_ENTRY_TYPE ||
+			!isRecord(entry.data) ||
+			entry.data.version !== 1
+		) {
+			continue;
+		}
+		if (!Array.isArray(entry.data.thinkingStripRanges)) return [];
+		const ranges: Array<[number, number]> = [];
+		for (const item of entry.data.thinkingStripRanges) {
+			if (
+				Array.isArray(item) &&
+				item.length === 2 &&
+				typeof item[0] === "number" &&
+				typeof item[1] === "number" &&
+				Number.isFinite(item[0]) &&
+				Number.isFinite(item[1])
+			) {
+				ranges.push([item[0], item[1]]);
+			}
+		}
+		return ranges;
+	}
+	return [];
+}
+
+function stripThinkingBlocksFromMessage<T extends AgentMessageLike>(
+	msg: T,
+): { message: T; stripped: number } {
+	if (msg.role !== "assistant" || !Array.isArray(msg.content)) {
+		return { message: msg, stripped: 0 };
+	}
+	const filtered = (msg.content as ContentBlockLike[]).filter(
+		(block) =>
+			!(
+				isRecord(block) &&
+				(block.type === "thinking" || block.type === "redacted_thinking")
+			),
+	);
+	if (filtered.length === 0 || filtered.length === msg.content.length) {
+		return { message: msg, stripped: 0 };
+	}
+	return {
+		message: { ...msg, content: filtered },
+		stripped: msg.content.length - filtered.length,
+	};
 }
 
 export function readMicrocompactState(
@@ -350,10 +407,27 @@ export function readMicrocompactState(
 export function applyPersistedMicrocompact<T extends AgentMessageLike>(
 	messages: readonly T[],
 	cleared: ReadonlyMap<string, { tombstone?: string; evictImages?: boolean }>,
+	thinkingStripRanges: ReadonlyArray<readonly [number, number]> = [],
 ): { messages: T[]; applied: number } {
-	if (cleared.size === 0) return { messages: [...messages], applied: 0 };
+	if (cleared.size === 0 && thinkingStripRanges.length === 0) {
+		return { messages: [...messages], applied: 0 };
+	}
 	let applied = 0;
 	const next = messages.map((msg) => {
+		if (
+			thinkingStripRanges.length > 0 &&
+			msg.role === "assistant" &&
+			typeof msg.timestamp === "number"
+		) {
+			const ts = msg.timestamp;
+			if (thinkingStripRanges.some(([from, through]) => ts >= from && ts <= through)) {
+				const res = stripThinkingBlocksFromMessage(msg);
+				if (res.stripped > 0) {
+					applied++;
+					return res.message;
+				}
+			}
+		}
 		if (msg.role !== "toolResult" || typeof msg.toolCallId !== "string") {
 			return msg;
 		}
@@ -410,6 +484,8 @@ export interface MicrocompactResult<T> {
 	imageTokensSaved: number;
 	charsSaved: number;
 	estimatedTokensSaved: number;
+	thinkingStripped?: number;
+	thinkingStripRange?: [number, number];
 }
 
 /**
@@ -512,6 +588,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	let imageBytesSaved = 0;
 	let imageTokensSaved = 0;
 	let charsSaved = 0;
+	let firstClearedIndex = -1;
 
 	const next = messages.map((msg, index) => {
 		if (index < minIndex || msg.role !== "toolResult") return msg;
@@ -541,6 +618,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 				return block;
 			});
 			if (msgImagesEvicted > 0) {
+				if (firstClearedIndex === -1) firstClearedIndex = index;
 				if (typeof msg.toolCallId === "string") {
 					clearedToolCallIds.push(msg.toolCallId);
 					clearedEntries.push({
@@ -595,6 +673,7 @@ export function microcompactMessages<T extends AgentMessageLike>(
 		const tombstone = `[Tool output cleared — ${name}${targetLabel}, ${chars.toLocaleString()} chars, ${reason}. Re-run if needed.]`;
 
 		if (tombstone.length >= chars) return msg;
+		if (firstClearedIndex === -1) firstClearedIndex = index;
 		clearedCount++;
 		if (isSupersededRead) supersededCount++;
 		if (typeof msg.toolCallId === "string") {
@@ -613,9 +692,45 @@ export function microcompactMessages<T extends AgentMessageLike>(
 	});
 
 	if (clearedCount === 0 && imagesEvicted === 0) return undefined;
+
+	// Clearing any earlier tool result invalidates Anthropic thinking signatures
+	// on every subsequent assistant message. Strip those downstream thinking blocks
+	// on the same turn so Anthropic does not drop them with prefix_binding_mismatch
+	// and trigger a second full-history cache miss on Turn N+1.
+	let thinkingStripped = 0;
+	let minStrippedTs: number | undefined;
+	let maxStrippedTs: number | undefined;
+	const finalMessages =
+		firstClearedIndex >= 0
+			? next.map((msg, index) => {
+					if (index <= firstClearedIndex || msg.role !== "assistant") {
+						return msg;
+					}
+					const res = stripThinkingBlocksFromMessage(msg);
+					if (res.stripped > 0) {
+						thinkingStripped += res.stripped;
+						const ts = (msg as { timestamp?: unknown }).timestamp;
+						if (typeof ts === "number" && Number.isFinite(ts)) {
+							if (minStrippedTs === undefined || ts < minStrippedTs) {
+								minStrippedTs = ts;
+							}
+							if (maxStrippedTs === undefined || ts > maxStrippedTs) {
+								maxStrippedTs = ts;
+							}
+						}
+						return res.message;
+					}
+					return msg;
+				})
+			: next;
+
+	const thinkingStripRange: [number, number] | undefined =
+		minStrippedTs !== undefined && maxStrippedTs !== undefined
+			? [minStrippedTs, maxStrippedTs]
+			: undefined;
 	const estimatedTokensSaved = Math.ceil(charsSaved / 4) + imageTokensSaved;
 	return {
-		messages: next,
+		messages: finalMessages,
 		clearedCount,
 		supersededCount,
 		clearedToolCallIds,
@@ -625,6 +740,8 @@ export function microcompactMessages<T extends AgentMessageLike>(
 		imageTokensSaved,
 		charsSaved,
 		estimatedTokensSaved,
+		...(thinkingStripped > 0 ? { thinkingStripped } : {}),
+		...(thinkingStripRange ? { thinkingStripRange } : {}),
 	};
 }
 
@@ -737,6 +854,7 @@ export function registerMicrocompact(
 		string,
 		Map<string, { tombstone?: string; evictImages?: boolean }>
 	>();
+	const thinkingRangesBySession = new Map<string, Array<[number, number]>>();
 
 	const resetSession = (sessionId?: string) => {
 		if (sessionId) {
@@ -744,11 +862,13 @@ export function registerMicrocompact(
 			activeReadsBySession.delete(sessionId);
 			activeImagesBySession.delete(sessionId);
 			clearedBySession.delete(sessionId);
+			thinkingRangesBySession.delete(sessionId);
 		} else {
 			seenSessions.clear();
 			activeReadsBySession.clear();
 			activeImagesBySession.clear();
 			clearedBySession.clear();
+			thinkingRangesBySession.clear();
 		}
 		pendingReads.clear();
 	};
@@ -1078,10 +1198,19 @@ export function registerMicrocompact(
 			sessionCleared = readMicrocompactState(branch);
 			clearedBySession.set(sessionId, sessionCleared);
 		}
+		let sessionThinkingRanges = thinkingRangesBySession.get(sessionId);
+		if (!sessionThinkingRanges) {
+			sessionThinkingRanges = readMicrocompactThinkingRanges(branch);
+			thinkingRangesBySession.set(sessionId, sessionThinkingRanges);
+		}
 
 		// Always replay previously cleared tombstones first so Turn N+1 stays
 		// byte-identical to the compacted prefix cached on Turn N.
-		const replayed = applyPersistedMicrocompact(rawMessages, sessionCleared);
+		const replayed = applyPersistedMicrocompact(
+			rawMessages,
+			sessionCleared,
+			sessionThinkingRanges,
+		);
 		const messages = replayed.messages;
 
 		const persistedWarmth = readWarmthState(branch);
@@ -1174,8 +1303,11 @@ export function registerMicrocompact(
 				...(entry.evictImages ? { evictImages: true } : {}),
 			});
 		}
+		if (result.thinkingStripRange) {
+			sessionThinkingRanges.push(result.thinkingStripRange);
+		}
 		if (
-			result.clearedEntries.length > 0 &&
+			(result.clearedEntries.length > 0 || result.thinkingStripRange) &&
 			typeof pi.appendEntry === "function"
 		) {
 			const activeToolCallIds = new Set<string>();
@@ -1190,10 +1322,17 @@ export function registerMicrocompact(
 			const persisted: PersistedMicrocompactState = {
 				version: 1,
 				cleared: Object.fromEntries(sessionCleared.entries()),
+				...(sessionThinkingRanges.length > 0
+					? { thinkingStripRanges: sessionThinkingRanges }
+					: {}),
 			};
 			pi.appendEntry(MICROCOMPACT_ENTRY_TYPE, persisted);
 		}
 		forgetClearedToolCallIds(sessionId, result.clearedToolCallIds);
+		telemetry?.recordIntentionalMutation(sessionId, "microcompact");
+		if (result.thinkingStripped && result.thinkingStripped > 0) {
+			telemetry?.recordThinkingStripped(result.thinkingStripped);
+		}
 		if (result.clearedCount > 0) {
 			telemetry?.recordMicrocompact(
 				result.clearedCount,

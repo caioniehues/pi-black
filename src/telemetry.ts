@@ -383,7 +383,10 @@ export type CacheMissReason =
 	| "prefix-drift"
 	| "mcp-tools-changed"
 	| "compaction"
+	| "microcompact"
 	| "server-evicted";
+
+export type IntentionalMutationKind = "microcompact" | "thinking-strip";
 
 export interface CacheMissForensics {
 	reason: CacheMissReason;
@@ -471,6 +474,12 @@ export class PiBlackTelemetry {
 	private turnHadDrift = false;
 	private pendingMcpToolsChange = false;
 	private pendingCompaction = false;
+	private pendingIntentionalMutation: IntentionalMutationKind | undefined;
+	private prefixBindingMismatches = 0;
+	private thinkingBlocksDropped = 0;
+	private pendingPrefixMismatch:
+		| { count: number; earliestMessageIndex?: number }
+		| undefined;
 	private previousResponseAt: number | undefined;
 	private rateLimits: RateLimitSnapshot | undefined;
 	private lastResponseAt: number | undefined;
@@ -482,6 +491,7 @@ export class PiBlackTelemetry {
 		"prefix-drift": 0,
 		"mcp-tools-changed": 0,
 		compaction: 0,
+		microcompact: 0,
 		"server-evicted": 0,
 	};
 	private lastMissForensics: CacheMissForensics | undefined;
@@ -507,6 +517,8 @@ export class PiBlackTelemetry {
 			lastDrift?: PrefixDriftReport;
 			pendingDriftAlert?: PrefixDriftReport;
 			pendingCompaction: boolean;
+			pendingIntentionalMutation?: IntentionalMutationKind;
+			pendingPrefixMismatch?: { count: number; earliestMessageIndex?: number };
 		}
 	>();
 	private readonly driftTracker = new PrefixDriftTracker();
@@ -615,7 +627,11 @@ export class PiBlackTelemetry {
 		if (timing) timing.turnHadDrift = false;
 		if (sessionId && !meta?.isWarmPing) {
 			const drift = this.driftTracker.observe(sessionId, payload);
-			if (drift) {
+			const intentional = timing?.pendingIntentionalMutation;
+			const isOnlyMessageMutation =
+				drift !== undefined &&
+				drift.driftedFields.every((f) => f.startsWith("messages["));
+			if (drift && !(intentional && isOnlyMessageMutation)) {
 				this.driftEvents++;
 				this.lastDrift = drift;
 				this.pendingDriftAlert = drift;
@@ -794,6 +810,9 @@ export class PiBlackTelemetry {
 			const sessionCompaction = timing
 				? timing.pendingCompaction
 				: this.pendingCompaction;
+			const sessionIntentional = timing
+				? timing.pendingIntentionalMutation
+				: this.pendingIntentionalMutation;
 			const sessionDrift = timing ? timing.turnHadDrift : this.turnHadDrift;
 			const sessionLastDrift = timing ? timing.lastDrift : this.lastDrift;
 			if (sessionCompaction) {
@@ -803,17 +822,19 @@ export class PiBlackTelemetry {
 					reason: "mcp-tools-changed",
 					cacheWriteTokens: cacheWrite,
 				};
-			} else if (sessionDrift && sessionLastDrift) {
-				classified = {
-					reason: "prefix-drift",
-					cacheWriteTokens: cacheWrite,
-					detail: sessionLastDrift.driftedFields.join(", "),
-				};
 			} else if (prevRespAt !== undefined && elapsed > sessionTtlMs) {
 				classified = {
 					reason: "ttl-expired",
 					cacheWriteTokens: cacheWrite,
 					detail: `idle ${formatDurationShort(elapsed)}`,
+				};
+			} else if (sessionIntentional === "microcompact") {
+				classified = { reason: "microcompact", cacheWriteTokens: cacheWrite };
+			} else if (sessionDrift && sessionLastDrift) {
+				classified = {
+					reason: "prefix-drift",
+					cacheWriteTokens: cacheWrite,
+					detail: sessionLastDrift.driftedFields.join(", "),
 				};
 			} else {
 				classified = {
@@ -833,8 +854,13 @@ export class PiBlackTelemetry {
 				this.ratchetMessageTtl(sessionId);
 			}
 		}
-		if (timing) timing.pendingCompaction = false;
-		else this.pendingCompaction = false;
+		if (timing) {
+			timing.pendingCompaction = false;
+			timing.pendingIntentionalMutation = undefined;
+		} else {
+			this.pendingCompaction = false;
+			this.pendingIntentionalMutation = undefined;
+		}
 		this.pendingMcpToolsChange = false;
 		return classified;
 	}
@@ -853,6 +879,42 @@ export class PiBlackTelemetry {
 
 	recordThinkingStripped(count: number): void {
 		if (count > 0) this.thinkingBlocksStripped += count;
+	}
+
+	recordPrefixBindingMismatch(
+		sessionId: string | undefined,
+		droppedCount: number,
+		earliestMessageIndex?: number,
+	): void {
+		if (droppedCount <= 0) return;
+		this.prefixBindingMismatches++;
+		this.thinkingBlocksDropped += droppedCount;
+		const rec = {
+			count: droppedCount,
+			...(earliestMessageIndex !== undefined ? { earliestMessageIndex } : {}),
+		};
+		if (sessionId) {
+			this.getOrCreateSessionTiming(sessionId).pendingPrefixMismatch = rec;
+		} else {
+			this.pendingPrefixMismatch = rec;
+		}
+	}
+
+	consumePendingPrefixMismatch(
+		sessionId?: string,
+	): { count: number; earliestMessageIndex?: number } | undefined {
+		if (sessionId) {
+			const timing = this.sessionTiming.get(sessionId);
+			if (timing) {
+				const rec = timing.pendingPrefixMismatch;
+				timing.pendingPrefixMismatch = undefined;
+				return rec;
+			}
+			if (this.sessionTiming.size > 0) return undefined;
+		}
+		const rec = this.pendingPrefixMismatch;
+		this.pendingPrefixMismatch = undefined;
+		return rec;
 	}
 
 	recordMicrocompact(clearedCount: number, estimatedTokensSaved: number): void {
@@ -932,6 +994,21 @@ export class PiBlackTelemetry {
 			this.getOrCreateSessionTiming(sessionId).pendingCompaction = true;
 		} else {
 			this.pendingCompaction = true;
+		}
+	}
+
+	recordIntentionalMutation(
+		sessionId: string | undefined,
+		kind: IntentionalMutationKind,
+	): void {
+		if (sessionId) {
+			const timing = this.getOrCreateSessionTiming(sessionId);
+			// Keep "microcompact" if already set on this turn (more specific than thinking-strip).
+			if (timing.pendingIntentionalMutation !== "microcompact") {
+				timing.pendingIntentionalMutation = kind;
+			}
+		} else if (this.pendingIntentionalMutation !== "microcompact") {
+			this.pendingIntentionalMutation = kind;
 		}
 	}
 

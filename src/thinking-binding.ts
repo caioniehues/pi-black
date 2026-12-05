@@ -23,6 +23,7 @@ export interface BindingState {
 	version: 1;
 	fingerprint: string;
 	staleThrough?: number;
+	staleRanges?: Array<[number, number]>;
 }
 
 interface AnthropicBlock {
@@ -85,13 +86,29 @@ export function parseAnthropicPayload(
 	return payload as unknown as AnthropicPayload;
 }
 
+function isValidRanges(value: unknown): value is Array<[number, number]> {
+	return (
+		Array.isArray(value) &&
+		value.every(
+			(item) =>
+				Array.isArray(item) &&
+				item.length === 2 &&
+				typeof item[0] === "number" &&
+				typeof item[1] === "number" &&
+				Number.isFinite(item[0]) &&
+				Number.isFinite(item[1]),
+		)
+	);
+}
+
 function isBindingState(value: unknown): value is BindingState {
 	return (
 		isRecord(value) &&
 		value.version === 1 &&
 		typeof value.fingerprint === "string" &&
 		(value.staleThrough === undefined ||
-			typeof value.staleThrough === "number")
+			typeof value.staleThrough === "number") &&
+		(value.staleRanges === undefined || isValidRanges(value.staleRanges))
 	);
 }
 
@@ -208,42 +225,82 @@ export function newestAssistantTimestamp(
 	return newest;
 }
 
-export function reportsPrefixMismatch(message: unknown): boolean {
-	if (!isRecord(message) || message.role !== "assistant") return false;
+export interface PrefixMismatchInfo {
+	count: number;
+	earliestMessageIndex?: number;
+}
+
+export function extractPrefixMismatchInfo(message: unknown): PrefixMismatchInfo {
+	if (!isRecord(message) || message.role !== "assistant") return { count: 0 };
 	const diagnostics = Array.isArray(message.diagnostics)
 		? message.diagnostics
 		: [];
-	return diagnostics.some((diagnostic) => {
-		if (!isRecord(diagnostic)) return false;
-		if (diagnostic.type !== "anthropic_input_transformations") return false;
+	let count = 0;
+	let earliestMessageIndex: number | undefined;
+	for (const diagnostic of diagnostics) {
+		if (!isRecord(diagnostic)) continue;
+		if (diagnostic.type !== "anthropic_input_transformations") continue;
 		const details = isRecord(diagnostic.details)
 			? diagnostic.details
 			: undefined;
 		const transformations = details?.transformations;
-		return (
-			Array.isArray(transformations) &&
-			transformations.some(
-				(item) =>
-					isRecord(item) &&
-					item.type === "thinking_dropped" &&
-					item.reason === "prefix_binding_mismatch",
-			)
-		);
-	});
+		if (!Array.isArray(transformations)) continue;
+		for (const item of transformations) {
+			if (
+				!isRecord(item) ||
+				item.type !== "thinking_dropped" ||
+				item.reason !== "prefix_binding_mismatch"
+			) {
+				continue;
+			}
+			count++;
+			if (typeof item.path === "string") {
+				const m = /^messages\.(\d+)\b/u.exec(item.path);
+				if (m) {
+					const idx = Number(m[1]);
+					if (
+						Number.isFinite(idx) &&
+						(earliestMessageIndex === undefined || idx < earliestMessageIndex)
+					) {
+						earliestMessageIndex = idx;
+					}
+				}
+			}
+		}
+	}
+	return {
+		count,
+		...(earliestMessageIndex !== undefined ? { earliestMessageIndex } : {}),
+	};
+}
+
+export function reportsPrefixMismatch(message: unknown): boolean {
+	return extractPrefixMismatchInfo(message).count > 0;
 }
 
 export function stripStaleThinking<T extends AgentMessageLike>(
 	messages: readonly T[],
-	staleThrough: number,
+	staleThrough?: number,
+	staleRanges?: ReadonlyArray<readonly [number, number]>,
 ): { messages: T[]; stripped: number } | undefined {
+	if (staleThrough === undefined && (!staleRanges || staleRanges.length === 0)) {
+		return undefined;
+	}
 	let stripped = 0;
 	const next = messages.map((message) => {
 		if (
 			message.role !== "assistant" ||
 			typeof message.timestamp !== "number" ||
-			message.timestamp > staleThrough ||
 			!Array.isArray(message.content)
 		) {
+			return message;
+		}
+		const ts = message.timestamp;
+		const inCutoff = staleThrough !== undefined && ts <= staleThrough;
+		const inRange =
+			staleRanges?.some(([from, through]) => ts >= from && ts <= through) ??
+			false;
+		if (!inCutoff && !inRange) {
 			return message;
 		}
 		const content = message.content.filter(
@@ -275,7 +332,12 @@ export function registerThinkingBinding(
 ): void {
 	const sessionState = new Map<
 		string,
-		{ newestAssistant?: number; fingerprint?: string }
+		{
+			newestAssistant?: number;
+			fingerprint?: string;
+			assistantTimestamps?: number[];
+			payloadAssistantOrdinals?: Map<number, number>;
+		}
 	>();
 	const getSessionKey = (ctx: {
 		sessionManager?: { getSessionId?: () => string };
@@ -300,15 +362,34 @@ export function registerThinkingBinding(
 		if (ctx.model?.api !== "anthropic-messages") return;
 		if (isNonOAuthAnthropicContext(ctx)) return;
 		const messages = event.messages as unknown as AgentMessageLike[];
-		getState(getSessionKey(ctx)).newestAssistant =
-			newestAssistantTimestamp(messages);
+		const s = getState(getSessionKey(ctx));
+		s.newestAssistant = newestAssistantTimestamp(messages);
+		s.assistantTimestamps = messages
+			.filter(
+				(m): m is AgentMessageLike & { timestamp: number } =>
+					m.role === "assistant" && typeof m.timestamp === "number",
+			)
+			.map((m) => m.timestamp);
 		const state = readBindingState(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);
-		if (state?.staleThrough === undefined) return;
-		const result = stripStaleThinking(messages, state.staleThrough);
+		if (
+			state?.staleThrough === undefined &&
+			(!state?.staleRanges || state.staleRanges.length === 0)
+		) {
+			return;
+		}
+		const result = stripStaleThinking(
+			messages,
+			state.staleThrough,
+			state.staleRanges,
+		);
 		if (!result) return;
 		telemetry?.recordThinkingStripped(result.stripped);
+		telemetry?.recordIntentionalMutation(
+			ctx.sessionManager.getSessionId?.(),
+			"thinking-strip",
+		);
 		return { messages: result.messages as typeof event.messages };
 	});
 
@@ -320,6 +401,14 @@ export function registerThinkingBinding(
 		if (!payload) return;
 		const sessionId = ctx.sessionManager.getSessionId?.();
 		const s = getState(getSessionKey(ctx));
+		const ordinals = new Map<number, number>();
+		let ordinal = 0;
+		for (let i = 0; i < payload.messages.length; i++) {
+			if (payload.messages[i]?.role === "assistant") {
+				ordinals.set(i, ordinal++);
+			}
+		}
+		s.payloadAssistantOrdinals = ordinals;
 		const effectiveSystem = stabilizer
 			? stabilizer.previewEffectiveSystem(sessionId, payload.system, env)
 			: payload.system;
@@ -332,13 +421,22 @@ export function registerThinkingBinding(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);
 		if (previous?.fingerprint === fingerprint) return;
-		const staleThrough = previous
-			? (s.newestAssistant ?? previous.staleThrough)
-			: undefined;
-		record({ version: 1, fingerprint, staleThrough });
-		if (!previous || s.newestAssistant === undefined) return;
+		const hadPreviousFingerprint = Boolean(previous?.fingerprint);
+		const staleThrough = hadPreviousFingerprint
+			? (s.newestAssistant ?? previous?.staleThrough)
+			: previous?.staleThrough;
+		record({
+			version: 1,
+			fingerprint,
+			staleThrough,
+			...(previous?.staleRanges ? { staleRanges: previous.staleRanges } : {}),
+		});
+		if (!hadPreviousFingerprint || s.newestAssistant === undefined) return;
 		const result = stripPayloadThinking(payload);
-		if (result.stripped > 0) telemetry?.recordThinkingStripped(result.stripped);
+		if (result.stripped > 0) {
+			telemetry?.recordThinkingStripped(result.stripped);
+			telemetry?.recordIntentionalMutation(sessionId, "thinking-strip");
+		}
 		return result.payload;
 	});
 
@@ -353,20 +451,108 @@ export function registerThinkingBinding(
 		) {
 			return;
 		}
-		if (!reportsPrefixMismatch(event.message)) return;
+		const info = extractPrefixMismatchInfo(event.message);
+		if (info.count === 0) return;
+		telemetry?.recordPrefixBindingMismatch(
+			ctx.sessionManager.getSessionId?.(),
+			info.count,
+			info.earliestMessageIndex,
+		);
+
+		const replyTs =
+			isRecord(event.message) && typeof event.message.timestamp === "number"
+				? event.message.timestamp
+				: undefined;
+		const throughTs =
+			replyTs !== undefined
+				? Math.max(s.newestAssistant, replyTs)
+				: s.newestAssistant;
+
 		const previous = readBindingState(
 			ctx.sessionManager.getBranch() as unknown as SessionEntryLike[],
 		);
+
+		// Resolve the earliest mismatched payload message index back to its assistant
+		// timestamp so a late single-message mismatch doesn't wipe earlier cached history.
+		let fromTs: number | undefined;
+		if (
+			info.earliestMessageIndex !== undefined &&
+			s.payloadAssistantOrdinals &&
+			s.assistantTimestamps
+		) {
+			const ord = s.payloadAssistantOrdinals.get(info.earliestMessageIndex);
+			if (ord !== undefined && ord > 0 && ord < s.assistantTimestamps.length) {
+				fromTs = s.assistantTimestamps[ord];
+			}
+		}
+
+		if (fromTs !== undefined) {
+			const existingRanges = previous?.staleRanges ?? [];
+			const alreadyCovered =
+				(previous?.staleThrough !== undefined &&
+					previous.staleThrough >= throughTs) ||
+				existingRanges.some(
+					([from, through]) => from <= fromTs && through >= throughTs,
+				);
+			if (alreadyCovered) return;
+			record({
+				version: 1,
+				fingerprint: s.fingerprint,
+				...(previous?.staleThrough !== undefined
+					? { staleThrough: previous.staleThrough }
+					: {}),
+				staleRanges: [...existingRanges, [fromTs, throughTs]],
+			});
+			return;
+		}
+
 		if (
 			previous?.staleThrough !== undefined &&
-			previous.staleThrough >= s.newestAssistant
+			previous.staleThrough >= throughTs
 		) {
 			return;
 		}
 		record({
 			version: 1,
 			fingerprint: s.fingerprint,
-			staleThrough: s.newestAssistant,
+			staleThrough: throughTs,
+			...(previous?.staleRanges ? { staleRanges: previous.staleRanges } : {}),
+		});
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		if (!resolveThinkingBindingEnabled(env)) return;
+		if (isNonOAuthAnthropicContext(ctx)) return;
+		const branch =
+			typeof ctx.sessionManager?.getBranch === "function"
+				? (ctx.sessionManager.getBranch() as unknown as Array<
+						SessionEntryLike & { message?: AgentMessageLike }
+					>)
+				: [];
+		const s = sessionState.get(getSessionKey(ctx));
+		let newest = s?.newestAssistant;
+		for (const entry of branch) {
+			const msg = entry?.message;
+			if (
+				msg?.role === "assistant" &&
+				typeof msg.timestamp === "number" &&
+				(newest === undefined || msg.timestamp > newest)
+			) {
+				newest = msg.timestamp;
+			}
+		}
+		if (newest === undefined) return;
+		const previous = readBindingState(branch);
+		if (
+			previous?.staleThrough !== undefined &&
+			previous.staleThrough >= newest
+		) {
+			return;
+		}
+		record({
+			version: 1,
+			fingerprint: previous?.fingerprint ?? s?.fingerprint ?? "",
+			staleThrough: newest,
 		});
 	});
 

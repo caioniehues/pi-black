@@ -50,9 +50,13 @@ import {
 	updateSavedSetting,
 } from "../src/settings.ts";
 import {
+	appendTelemetryEvent,
+	defaultEventsPath,
 	defaultStatsPath,
 	formatStatsLedger,
+	formatTelemetryEventsSummary,
 	readStatsLedger,
+	readTelemetryEvents,
 	recordStatsLedgerDelta,
 	resolvePersistStatsEnabled,
 } from "../src/stats-ledger.ts";
@@ -263,22 +267,70 @@ export default function piBlack(pi: ExtensionAPI): void {
 				}
 			}
 
-			// Persist anonymous aggregate counters to cross-session stats ledger.
+			// Persist anonymous aggregate counters & anomaly events to cross-session ledger.
+			const now = Date.now();
+			const pendingMismatch = telemetry.consumePendingPrefixMismatch(sessionId);
+			const drift = telemetry.consumePendingDriftAlert(sessionId);
 			if (message?.usage && resolvePersistStatsEnabled()) {
 				const cacheWrite = message.usage.cacheWrite ?? 0;
 				const cacheWrite1h = Math.min(
 					cacheWrite,
 					Math.max(0, message.usage.cacheWrite1h ?? 0),
 				);
-				recordStatsLedgerDelta(defaultStatsPath(), {
-					requests: 1,
-					inputTokens: message.usage.input ?? 0,
-					cacheReadTokens: message.usage.cacheRead ?? 0,
-					cacheWrite5mTokens: Math.max(0, cacheWrite - cacheWrite1h),
-					cacheWrite1hTokens: cacheWrite1h,
-					tokensSaved: telemetry.consumePendingSavedTokensForLedger(),
-					...(miss ? { missReason: miss.reason } : {}),
-				});
+				recordStatsLedgerDelta(
+					defaultStatsPath(),
+					{
+						requests: 1,
+						inputTokens: message.usage.input ?? 0,
+						cacheReadTokens: message.usage.cacheRead ?? 0,
+						cacheWrite5mTokens: Math.max(0, cacheWrite - cacheWrite1h),
+						cacheWrite1hTokens: cacheWrite1h,
+						tokensSaved: telemetry.consumePendingSavedTokensForLedger(),
+						...(pendingMismatch
+							? {
+									prefixBindingMismatches: 1,
+									thinkingBlocksDropped: pendingMismatch.count,
+								}
+							: {}),
+						...(miss ? { missReason: miss.reason } : {}),
+					},
+					now,
+				);
+				const eventsPath = defaultEventsPath();
+				if (miss) {
+					appendTelemetryEvent(eventsPath, {
+						v: 1,
+						ts: now,
+						kind: "cache_miss",
+						reason: miss.reason,
+						cacheRead: message.usage.cacheRead ?? 0,
+						cacheWrite,
+						input: message.usage.input ?? 0,
+						...(miss.detail ? { detail: miss.detail } : {}),
+					});
+				}
+				if (pendingMismatch) {
+					appendTelemetryEvent(eventsPath, {
+						v: 1,
+						ts: now,
+						kind: "prefix_binding_mismatch",
+						droppedThinking: pendingMismatch.count,
+						...(pendingMismatch.earliestMessageIndex !== undefined
+							? { earliestMessageIndex: pendingMismatch.earliestMessageIndex }
+							: {}),
+						cacheRead: message.usage.cacheRead ?? 0,
+						cacheWrite,
+					});
+				}
+				if (drift && miss?.reason !== "prefix-drift") {
+					appendTelemetryEvent(eventsPath, {
+						v: 1,
+						ts: now,
+						kind: "prefix_drift",
+						driftedFields: drift.driftedFields,
+						cacheWrite,
+					});
+				}
 			}
 
 			if (
@@ -288,11 +340,10 @@ export default function piBlack(pi: ExtensionAPI): void {
 			) {
 				ctx.ui.setStatus(
 					TELEMETRY_STATUS_KEY,
-					telemetry.formatFooterStatus(currentCacheTtl(), Date.now(), sessionId),
+					telemetry.formatFooterStatus(currentCacheTtl(), now, sessionId),
 				);
 			}
 
-			const drift = telemetry.consumePendingDriftAlert(sessionId);
 			if (
 				drift &&
 				ctx?.hasUI &&
@@ -423,10 +474,18 @@ export default function piBlack(pi: ExtensionAPI): void {
 				}
 
 				if (sub === "stats") {
-					ctx.ui.notify(
-						formatStatsLedger(readStatsLedger(defaultStatsPath())),
-						"info",
+					const ledgerText = formatStatsLedger(
+						readStatsLedger(defaultStatsPath()),
 					);
+					const recentEvents = readTelemetryEvents(
+						defaultEventsPath(),
+						Date.now() - 24 * 3600_000,
+					);
+					const report =
+						recentEvents.length > 0
+							? `${ledgerText}\n\n${formatTelemetryEventsSummary(recentEvents, "24h")}`
+							: ledgerText;
+					ctx.ui.notify(report, "info");
 					return;
 				}
 

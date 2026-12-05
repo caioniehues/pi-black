@@ -1,5 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	statSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import type { CacheMissReason } from "./telemetry.ts";
 import {
 	atomicWriteFile,
@@ -14,6 +20,8 @@ export interface DailyStatsBucket {
 	cacheWrite5mTokens: number;
 	cacheWrite1hTokens: number;
 	tokensSaved: number;
+	prefixBindingMismatches: number;
+	thinkingBlocksDropped: number;
 	missForensics: Record<CacheMissReason, number>;
 }
 
@@ -29,6 +37,8 @@ export interface StatsDelta {
 	cacheWrite5mTokens?: number;
 	cacheWrite1hTokens?: number;
 	tokensSaved?: number;
+	prefixBindingMismatches?: number;
+	thinkingBlocksDropped?: number;
 	missReason?: CacheMissReason;
 }
 
@@ -42,11 +52,14 @@ function emptyBucket(): DailyStatsBucket {
 		cacheWrite5mTokens: 0,
 		cacheWrite1hTokens: 0,
 		tokensSaved: 0,
+		prefixBindingMismatches: 0,
+		thinkingBlocksDropped: 0,
 		missForensics: {
 			"ttl-expired": 0,
 			"prefix-drift": 0,
 			"mcp-tools-changed": 0,
 			compaction: 0,
+			microcompact: 0,
 			"server-evicted": 0,
 		},
 	};
@@ -90,12 +103,15 @@ export function readStatsLedger(filePath: string): PersistentStatsLedger {
 				cacheWrite5mTokens: Number(raw.cacheWrite5mTokens) || 0,
 				cacheWrite1hTokens: Number(raw.cacheWrite1hTokens) || 0,
 				tokensSaved: Number(raw.tokensSaved) || 0,
+				prefixBindingMismatches: Number(raw.prefixBindingMismatches) || 0,
+				thinkingBlocksDropped: Number(raw.thinkingBlocksDropped) || 0,
 				missForensics: {
 					"ttl-expired": Number(raw.missForensics?.["ttl-expired"]) || 0,
 					"prefix-drift": Number(raw.missForensics?.["prefix-drift"]) || 0,
 					"mcp-tools-changed":
 						Number(raw.missForensics?.["mcp-tools-changed"]) || 0,
 					compaction: Number(raw.missForensics?.compaction) || 0,
+					microcompact: Number(raw.missForensics?.microcompact) || 0,
 					"server-evicted": Number(raw.missForensics?.["server-evicted"]) || 0,
 				},
 			};
@@ -125,6 +141,8 @@ export function recordStatsLedgerDelta(
 	bucket.cacheWrite5mTokens += delta.cacheWrite5mTokens ?? 0;
 	bucket.cacheWrite1hTokens += delta.cacheWrite1hTokens ?? 0;
 	bucket.tokensSaved += delta.tokensSaved ?? 0;
+	bucket.prefixBindingMismatches += delta.prefixBindingMismatches ?? 0;
+	bucket.thinkingBlocksDropped += delta.thinkingBlocksDropped ?? 0;
 	if (delta.missReason) {
 		bucket.missForensics[delta.missReason]++;
 	}
@@ -158,11 +176,14 @@ function aggregateBuckets(buckets: readonly DailyStatsBucket[]): DailyStatsBucke
 		total.cacheWrite5mTokens += b.cacheWrite5mTokens;
 		total.cacheWrite1hTokens += b.cacheWrite1hTokens;
 		total.tokensSaved += b.tokensSaved;
+		total.prefixBindingMismatches += b.prefixBindingMismatches;
+		total.thinkingBlocksDropped += b.thinkingBlocksDropped;
 		total.missForensics["ttl-expired"] += b.missForensics["ttl-expired"];
 		total.missForensics["prefix-drift"] += b.missForensics["prefix-drift"];
 		total.missForensics["mcp-tools-changed"] +=
 			b.missForensics["mcp-tools-changed"];
 		total.missForensics.compaction += b.missForensics.compaction;
+		total.missForensics.microcompact += b.missForensics.microcompact;
 		total.missForensics["server-evicted"] += b.missForensics["server-evicted"];
 	}
 	return total;
@@ -196,6 +217,11 @@ function summarizeBucket(label: string, b: DailyStatsBucket): string {
 				]
 			: []),
 		...(misses ? [`    misses: ${misses}`] : []),
+		...(b.prefixBindingMismatches > 0
+			? [
+					`    prefix_binding_mismatch: ${b.prefixBindingMismatches} turn(s) (${b.thinkingBlocksDropped.toLocaleString()} thinking blocks dropped)`,
+				]
+			: []),
 	].join("\n");
 }
 
@@ -221,4 +247,162 @@ export function formatStatsLedger(
 		summarizeBucket("Last 7d ", sevenDay),
 		summarizeBucket("All-time", allTime),
 	].join("\n");
+}
+
+export type TelemetryEventKind =
+	| "cache_miss"
+	| "prefix_binding_mismatch"
+	| "prefix_drift"
+	| "rate_limit"
+	| "stream_stall";
+
+export interface TelemetryEvent {
+	v: 1;
+	ts: number;
+	kind: TelemetryEventKind;
+	reason?: CacheMissReason;
+	driftedFields?: string[];
+	droppedThinking?: number;
+	earliestMessageIndex?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	input?: number;
+	idleMs?: number;
+	status?: number;
+	detail?: string;
+}
+
+const DEFAULT_MAX_EVENTS_BYTES = 512 * 1024;
+
+export function defaultEventsPath(
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	const custom = env.PI_BLACK_EVENTS_PATH?.trim();
+	if (custom) return custom;
+	return join(resolvePiAgentDir(env), "cache", "pi-black", "events.jsonl");
+}
+
+/**
+ * Appends an anonymous telemetry event to a capped local JSONL file.
+ * Never writes prompts, tokens, headers, identifiers, or file paths.
+ */
+export function appendTelemetryEvent(
+	filePath: string,
+	event: TelemetryEvent,
+	maxBytes = DEFAULT_MAX_EVENTS_BYTES,
+): void {
+	try {
+		mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+		appendFileSync(filePath, `${JSON.stringify(event)}\n`, {
+			encoding: "utf8",
+			mode: 0o600,
+		});
+		if (maxBytes > 0 && statSync(filePath).size > maxBytes) {
+			const lines = readFileSync(filePath, "utf8")
+				.split("\n")
+				.filter((l) => l.length > 0);
+			const keepFrom = Math.floor(lines.length / 2);
+			const trimmed = `${lines.slice(keepFrom).join("\n")}\n`;
+			atomicWriteFile(filePath, trimmed, { dirMode: 0o700, fileMode: 0o600 });
+		}
+	} catch {
+		// Best-effort telemetry persistence; never break a Pi turn.
+	}
+}
+
+export function readTelemetryEvents(
+	filePath: string,
+	sinceMs?: number,
+): TelemetryEvent[] {
+	try {
+		if (!existsSync(filePath)) return [];
+		const lines = readFileSync(filePath, "utf8").split("\n");
+		const out: TelemetryEvent[] = [];
+		for (const line of lines) {
+			if (!line.trim()) continue;
+			try {
+				const parsed = JSON.parse(line) as Partial<TelemetryEvent>;
+				if (
+					parsed.v !== 1 ||
+					typeof parsed.ts !== "number" ||
+					typeof parsed.kind !== "string"
+				) {
+					continue;
+				}
+				if (sinceMs !== undefined && parsed.ts < sinceMs) continue;
+				out.push(parsed as TelemetryEvent);
+			} catch {
+				// Skip malformed lines.
+			}
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+export function formatTelemetryEventsSummary(
+	events: readonly TelemetryEvent[],
+	windowLabel = "24h",
+): string {
+	if (events.length === 0) {
+		return `Recent anomalies (${windowLabel}): none recorded.`;
+	}
+	const missesByReason: Record<string, number> = {};
+	let missWriteTokens = 0;
+	let pbmTurns = 0;
+	let pbmBlocks = 0;
+	let driftCount = 0;
+	const driftFields: Record<string, number> = {};
+	let rateLimits = 0;
+	let stalls = 0;
+
+	for (const ev of events) {
+		if (ev.kind === "cache_miss") {
+			const r = ev.reason ?? "unknown";
+			missesByReason[r] = (missesByReason[r] ?? 0) + 1;
+			missWriteTokens += ev.cacheWrite ?? 0;
+		} else if (ev.kind === "prefix_binding_mismatch") {
+			pbmTurns++;
+			pbmBlocks += ev.droppedThinking ?? 0;
+		} else if (ev.kind === "prefix_drift") {
+			driftCount++;
+			for (const f of ev.driftedFields ?? []) {
+				driftFields[f] = (driftFields[f] ?? 0) + 1;
+			}
+		} else if (ev.kind === "rate_limit") {
+			rateLimits++;
+		} else if (ev.kind === "stream_stall") {
+			stalls++;
+		}
+	}
+
+	const lines = [`Recent anomalies (${windowLabel}, ${events.length} event(s)):`];
+	const missParts = Object.entries(missesByReason)
+		.sort((a, b) => b[1] - a[1])
+		.map(([k, n]) => `${k}=${n}`);
+	if (missParts.length > 0) {
+		lines.push(
+			`  cache_miss: ${missParts.join(", ")} (+${missWriteTokens.toLocaleString()} write tok)`,
+		);
+	}
+	if (pbmTurns > 0) {
+		lines.push(
+			`  prefix_binding_mismatch: ${pbmTurns} (${pbmBlocks.toLocaleString()} blocks dropped)`,
+		);
+	}
+	if (driftCount > 0) {
+		const topFields = Object.entries(driftFields)
+			.sort((a, b) => b[1] - a[1])
+			.slice(0, 4)
+			.map(([k, n]) => `${k}=${n}`)
+			.join(", ");
+		lines.push(
+			`  prefix_drift: ${driftCount}${topFields ? ` (${topFields})` : ""}`,
+		);
+	}
+	if (rateLimits > 0 || stalls > 0) {
+		lines.push(`  transport: rate_limit=${rateLimits}, stream_stall=${stalls}`);
+	}
+	return lines.join("\n");
 }

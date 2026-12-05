@@ -168,13 +168,28 @@ describe("prefix-cache compaction core", () => {
 		const warmup = buildWarmupPayload(captured, {
 			model: "other",
 			system: [],
-			messages: [{ role: "user", content: "Summary message" }],
+			messages: [
+				{ role: "user", content: "Summary message" },
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "stale-pre-compact", signature: "sig" },
+						{ type: "text", text: "Kept reply" },
+					],
+				},
+			],
 		});
 		expect(warmup.max_tokens).toBe(1);
 		expect(warmup.model).toBe("claude-opus-5-5");
 		expect(warmup.system).toEqual(captured.system);
 		expect(warmup.tools).toEqual(captured.tools);
-		expect(warmup.messages).toEqual([{ role: "user", content: "Summary message" }]);
+		expect(warmup.messages).toEqual([
+			{ role: "user", content: "Summary message" },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "Kept reply" }],
+			},
+		]);
 	});
 
 	it("computes summary token budget and formats file lists", () => {

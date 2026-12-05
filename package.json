@@ -18,6 +18,7 @@
     "bench:cache": "node scripts/bench-cache.mjs",
     "check": "tsc --noEmit && vitest --run",
     "test": "vitest --run",
+    "telemetry": "node scripts/telemetry.mjs",
     "probe:cc": "node scripts/probe-claude-code.mjs",
     "probe:pi": "node scripts/probe-pi-live.mjs"
   },
